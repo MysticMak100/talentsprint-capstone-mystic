@@ -1,0 +1,33 @@
+# CausalPulse Capstone — Verified, Conflict-Free Pinned Dependencies (Python 3.11 / 3.12)
+# Verified with `uv pip check`, full `run_poc.py` (DoWhy + EconML + ruptures + DuckDB),
+# `pytest -v`, and Streamlit AppTest.
+# NOTE: No PyMC or pygraphviz required (zero C++ compiler / Graphviz binary friction across OSes).
+
+# Core Data & Storage
+duckdb==2.0.1
+pandas==2.2.3          # Pinned <3.0 for DoWhy 0.12 statsmodels Series positional compatibility
+numpy==2.2.6           # Pinned compatible with pandas 2.2.3, scipy, numba, and econml
+scipy==1.18.1
+pyarrow==26.0.1
+requests==2.34.2
+python-dotenv==1.2.4
+pydantic==2.14.4
+
+# Diagnostics, Time-Series & Statistical Guardrails (M1 - M3)
+statsmodels==0.15.0
+ruptures==1.1.10
+scikit-learn==1.9.1
+
+# Classical Causal Inference & Causal ML (M4 - M5)
+dowhy==0.12
+econml==0.17.1
+networkx==3.4.2        # Pinned <3.5 for DoWhy 0.12 nx.algorithms.d_separated compatibility
+pydot==3.0.4           # Pinned <4.0 for networkx 3.4.2 from_pydot compatibility
+lightgbm==4.7.0
+shap==0.54.1
+causal-learn==0.1.4.8
+
+# Interactive Workbench & Tests (M6 + CI)
+plotly==7.2.0
+streamlit==1.67.0
+pytest==9.2.0

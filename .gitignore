@@ -1,0 +1,34 @@
+# Python environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Secrets
+.env
+
+# Large raw data & local database (distributed via shared Drive, rebuilt via run_poc.py)
+data/raw/*.csv
+data/raw/*.zip
+data/synthetic/
+data/external/
+data/causalpulse.duckdb
+data/causalpulse.duckdb.wal
+!data/raw/.gitkeep
+!data/external_cache/*.parquet
+
+# Generated runtime outputs (reproducible via python run_poc.py)
+outputs/*.json
+outputs/*.md
+outputs/details/
+!outputs/.gitkeep
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

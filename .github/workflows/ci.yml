@@ -1,0 +1,23 @@
+name: CausalPulse PoC CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify-poc:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - name: Install pinned dependencies
+        run: pip install -r requirements.txt
+      - name: Run zero-config offline PoC pipeline
+        run: python run_poc.py --synthetic --skip-api --n-orders 5000
+      - name: Run pytest schema & analytical invariant suite
+        run: pytest -v
