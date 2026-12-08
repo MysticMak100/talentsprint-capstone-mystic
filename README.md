@@ -10,8 +10,8 @@ A **100% open-source, portable** Proof of Concept repository designed for a **6-
 
 ```bash
 # 1. Clone and enter the repository
-git clone https://github.com/lavanyarajesh1820-ctrl/CausalPulse.git
-cd CausalPulse
+git clone https://github.com/MysticMak100/talentsprint-capstone-mystic.git
+cd talentsprint-capstone-mystic
 
 # 2. Create a clean virtual environment & install verified pinned dependencies
 python3 -m venv .venv
