@@ -118,33 +118,35 @@ def fetch_weather_daily(skip_api: bool = False, refresh_cache: bool = False) -> 
 
     if not skip_api:
         try:
-            frames = []
             url = "https://archive-api.open-meteo.com/v1/archive"
-            for city_info in TOP_BR_CITIES:
-                params = {
-                    "latitude": city_info["lat"],
-                    "longitude": city_info["lon"],
-                    "start_date": START_DATE,
-                    "end_date": END_DATE,
-                    "daily": "precipitation_sum,temperature_2m_max,temperature_2m_min",
-                    "timezone": "America/Sao_Paulo",
-                }
-                resp = requests.get(url, params=params, timeout=15)
-                resp.raise_for_status()
-                daily = resp.json()["daily"]
+            params = {
+                "latitude": ",".join(str(c["lat"]) for c in TOP_BR_CITIES),
+                "longitude": ",".join(str(c["lon"]) for c in TOP_BR_CITIES),
+                "start_date": START_DATE,
+                "end_date": END_DATE,
+                "daily": "precipitation_sum,temperature_2m_max,temperature_2m_min",
+                "timezone": "America/Sao_Paulo",
+            }
+            resp = requests.get(url, params=params, timeout=25)
+            resp.raise_for_status()
+            payload = resp.json()
+            if isinstance(payload, dict):
+                payload = [payload]
+            frames = []
+            for city_info, city_payload in zip(TOP_BR_CITIES, payload):
+                daily = city_payload["daily"]
                 df_c = pd.DataFrame(
                     {
-                        "weather_date": pd.to_datetime(daily["time"]).dt.date,
+                        "weather_date": pd.to_datetime(daily["time"]).date,
                         "city": city_info["city"],
                         "state": city_info["state"],
                         "macro_region": city_info["macro_region"],
-                        "precipitation_mm": pd.to_numeric(daily["precipitation_sum"], errors="coerce").fillna(0.0),
-                        "temp_max_c": pd.to_numeric(daily["temperature_2m_max"], errors="coerce").fillna(25.0),
-                        "temp_min_c": pd.to_numeric(daily["temperature_2m_min"], errors="coerce").fillna(17.0),
+                        "precipitation_mm": pd.to_numeric(pd.Series(daily["precipitation_sum"]), errors="coerce").fillna(0.0),
+                        "temp_max_c": pd.to_numeric(pd.Series(daily["temperature_2m_max"]), errors="coerce").fillna(25.0),
+                        "temp_min_c": pd.to_numeric(pd.Series(daily["temperature_2m_min"]), errors="coerce").fillna(17.0),
                     }
                 )
                 frames.append(df_c)
-                time.sleep(0.15)
             weather_df = pd.concat(frames, ignore_index=True)
             weather_df.to_parquet(out_path, index=False)
             if refresh_cache or not cache_path.exists():

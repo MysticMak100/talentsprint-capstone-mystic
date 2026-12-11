@@ -122,8 +122,8 @@ def run_m1(db_path: Path = DEFAULT_DB_PATH) -> List[FindingRecord]:
     delta_total = float(df_shock["is_1_star_review"].mean() - df_base["is_1_star_review"].mean())
     rate_effect_total = float(region_decomp["rate_effect"].sum())
     mix_effect_total = float(region_decomp["mix_effect"].sum())
-    top_region = region_decomp.iloc[0]
-    top_cat = cat_decomp.iloc[0]
+    top_region = region_decomp.loc[region_decomp["total_contribution"].abs().idxmax()]
+    top_cat = cat_decomp.loc[cat_decomp["total_contribution"].abs().idxmax()]
 
     # Save rich details for Tab 1 Streamlit visualizations
     DETAILS_DIR.mkdir(parents=True, exist_ok=True)
@@ -144,11 +144,13 @@ def run_m1(db_path: Path = DEFAULT_DB_PATH) -> List[FindingRecord]:
     (DETAILS_DIR / "m1_details.json").write_text(json.dumps(details_payload, indent=2), encoding="utf-8")
 
     rate_share_pct = abs(rate_effect_total) / max(abs(rate_effect_total) + abs(mix_effect_total), 1e-6) * 100.0
+    direction_verb = "rose" if delta_total >= 0 else "dropped"
+    rate_driver_label = "rate degradation" if delta_total >= 0 else "rate change"
     finding = FindingRecord(
         module="m1_kpi_decomposition",
         business_question=(
-            "Which regions and product categories drove the May-June 2018 1-star review spike, "
-            "and was it true within-segment degradation or segment volume mix-shift?"
+            "Which regions and product categories drove the May-June 2018 1-star review shift, "
+            "and was it true within-segment rate change or segment volume mix-shift?"
         ),
         method="KPI Tree + Exact Kitagawa Mix-Shift Decomposition",
         segment=f"{top_region['macro_region']} (Top Category: {top_cat['category_group']})",
@@ -159,8 +161,8 @@ def run_m1(db_path: Path = DEFAULT_DB_PATH) -> List[FindingRecord]:
         statistical_guardrail=StatisticalGuardrail(),
         refutation_checks=RefutationChecks(),
         business_takeaway=(
-            f"Overall 1-star review rate jumped by {delta_total * 100:+.1f}pp in the May-June 2018 shock window "
-            f"({rate_share_pct:.0f}% driven by true within-segment rate degradation vs. volume mix-shift). "
+            f"Overall 1-star review rate {direction_verb} by {delta_total * 100:+.1f}pp in the May-June 2018 window "
+            f"({rate_share_pct:.0f}% driven by true within-segment {rate_driver_label} vs. volume mix-shift). "
             f"{top_region['macro_region']} contributed {top_region['total_contribution'] * 100:+.2f}pp of the shift, "
             f"while late deliveries account for {kpi_tree['late_share_of_all_1_stars'] * 100:.1f}% of all 1-star reviews."
         ),

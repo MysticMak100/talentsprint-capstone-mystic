@@ -367,6 +367,15 @@ def run_m4(db_path: Path = DEFAULT_DB_PATH) -> List[FindingRecord]:
         ),
     )
 
+    rdd_phrase = (
+        f"crossing from on-time to late causes an immediate {rdd['rdd_jump'] * 100:+.1f}pp jump in 1-star reviews "
+        f"(p={rdd['p_value']:.4f})"
+        if rdd["p_value"] < 0.05
+        else (
+            f"the local step right at Day 0 is {rdd['rdd_jump'] * 100:+.1f}pp (p={rdd['p_value']:.4f}, "
+            f"not a sharp Day-0 step — dissatisfaction accelerates steeply from Day +2 onward)"
+        )
+    )
     f_rdd = FindingRecord(
         module="m4_causal_rdd_did",
         business_question=(
@@ -387,8 +396,7 @@ def run_m4(db_path: Path = DEFAULT_DB_PATH) -> List[FindingRecord]:
         ),
         business_takeaway=(
             f"Right at the promised delivery cutoff (ETA = 0, n={rdd['n_obs_in_bandwidth']:,} within +-7 days), "
-            f"crossing from on-time to late causes an immediate {rdd['rdd_jump'] * 100:+.1f}pp jump in 1-star reviews "
-            f"(p={rdd['p_value']:.4f}). Separately, DiD shows the May 2018 strike added {did['did_estimate'] * 100:+.1f}pp "
+            f"{rdd_phrase}. Separately, DiD shows the May 2018 strike added {did['did_estimate'] * 100:+.1f}pp "
             f"extra 1-star risk in strike-exposed Southeast/South corridors."
         ),
     )
