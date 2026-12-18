@@ -30,7 +30,7 @@ Because Option 2 lets users **upload the 9 Kaggle Olist CSVs (or 1 ZIP ~45 MB)**
    colorFrom: blue
    colorTo: green
    sdk: streamlit
-   sdk_version: 1.41.0
+   sdk_version: 1.67.0
    python_version: 3.12
    app_file: app/main.py
    pinned: false
