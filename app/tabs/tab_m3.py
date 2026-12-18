@@ -28,14 +28,18 @@ def render(details: dict, f_fdr: FindingRecord | None, f_bench: FindingRecord | 
 
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Slices Tested", f"{summ.get('n_slices_tested', 0)}")
-    c2.metric("Pass BH-FDR (q < 0.05)", f"{summ.get('n_fdr_bh_q_lt_005', 0)}", f"Raw p<0.05: {summ.get('n_raw_p_lt_005', 0)}")
+    c2.metric(
+        "Pass BH-FDR (q < 0.05)",
+        f"{summ.get('n_fdr_bh_q_lt_005', 0)}",
+        f"BY: {summ.get('n_fdr_by_q_lt_005', 0)} · Bonf: {summ.get('n_bonferroni_sig', 0)}",
+        delta_color="off",
+    )
     c3.metric("Underpowered (<80%)", f"{summ.get('n_underpowered_slices', 0)}")
     c4.metric("Analytical P(Lift > 0)", f"{bayes.get('bayesian_prob_positive', 0)*100:.2f}%")
 
     col_l, col_r = st.columns(2)
 
     with col_l:
-        # Bayesian Beta-Binomial Posterior Curves
         x_grid = np.linspace(0.01, 0.70, 240)
         y_on = stats.beta.pdf(x_grid, bayes["alpha_ontime"], bayes["beta_ontime"])
         y_late = stats.beta.pdf(x_grid, bayes["alpha_late"], bayes["beta_late"])
@@ -46,7 +50,6 @@ def render(details: dict, f_fdr: FindingRecord | None, f_bench: FindingRecord | 
         st.plotly_chart(fig_b, width="stretch")
 
     with col_r:
-        # Known Ground-Truth Synthetic MAE Benchmark
         if bench:
             fig_m = go.Figure()
             labels = ["Naive Correlation", "IPW Causal", "Doubly-Robust AIPW"]
@@ -63,10 +66,26 @@ def render(details: dict, f_fdr: FindingRecord | None, f_bench: FindingRecord | 
             fig_m.update_layout(title="Synthetic Ground-Truth Benchmark: Naive vs. Causal ATE & MAE", yaxis_title="Estimated Lift (pp)", height=350)
             st.plotly_chart(fig_m, width="stretch")
 
-    # Slice Guardrail Table
-    st.markdown("#### Region x Category Slice Screening (Power + BH-FDR + BY + Bayesian Lift)")
+    mde_sens = pd.DataFrame(details.get("mde_sensitivity", []))
+    if not mde_sens.empty:
+        fig_s = go.Figure()
+        fig_s.add_bar(name="Well-Powered (≥80%)", x=mde_sens["mde_pp"], y=mde_sens["powered_slices"], marker_color="#34a853")
+        fig_s.add_bar(name="Underpowered (<80%)", x=mde_sens["mde_pp"], y=mde_sens["underpowered_slices"], marker_color="#fbbc04")
+        fig_s.update_layout(
+            title="Multi-MDE Power Sensitivity: How Many Slices Reach 80% Power?",
+            barmode="stack",
+            yaxis_title="Number of Slices",
+            xaxis_title="Minimum Detectable Effect (MDE)",
+            height=260,
+        )
+        st.plotly_chart(fig_s, width="stretch")
+
+    st.markdown("#### Region × Category Slice Screening (Power + BH-FDR + BY + Bonferroni + Bayesian Lift)")
+    only_powered = st.checkbox("Show only well-powered slices (≥80% power at +5pp MDE)", value=False, key="m3_only_powered")
+    view_df = slices_df[~slices_df["is_underpowered"]] if only_powered else slices_df
     show_cols = [
-        "slice", "n_total", "observed_lift", "p_value", "fdr_bh_q", "passes_fdr_bh",
-        "passes_fdr_by", "power_mde_5pp", "is_underpowered", "bayesian_prob_positive",
+        "slice", "n_total", "n_late", "observed_lift", "p_value", "fdr_bh_q",
+        "passes_fdr_bh", "passes_fdr_by", "passes_bonferroni", "power_mde_5pp",
+        "is_underpowered", "bayesian_prob_positive",
     ]
-    st.dataframe(slices_df[show_cols], width="stretch", height=340)
+    st.dataframe(view_df[show_cols], width="stretch", height=340)

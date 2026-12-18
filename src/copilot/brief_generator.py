@@ -23,15 +23,16 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Tuple
+from typing import Dict, List, Tuple
 
 import requests
 from dotenv import load_dotenv
 
 from src.common.config import BRIEF_PATH, DETAILS_DIR, FINDINGS_PATH
-from src.common.schema import FindingRecord, load_findings
+from src.common.schema import FindingRecord, classify_finding_status, load_findings
 
 GROUNDING_SYSTEM_PROMPT = (
     "You are CausalPulse Copilot, an executive decision intelligence narrator. "
@@ -50,14 +51,37 @@ def _fmt_pct(val: float | None) -> str:
     return f"{val * 100:+.1f}pp"
 
 
+def verify_brief_grounding(brief_md: str, findings: List[FindingRecord]) -> Dict[str, object]:
+    """Verify every cited `[module_id]` in the brief exists in validated `findings.json`."""
+    valid_modules = {f.module for f in findings}
+    cited_raw = re.findall(r"\[([a-z0-9_]+)\]", brief_md)
+    cited_modules = [c for c in cited_raw if c.startswith("m") and "_" in c]
+    unknown = sorted(set(cited_modules) - valid_modules)
+    covered = sorted(set(cited_modules) & valid_modules)
+    return {
+        "n_findings_total": len(findings),
+        "n_modules_cited": len(covered),
+        "cited_modules": covered,
+        "unknown_citations": unknown,
+        "has_candidate_hypothesis_section": "Candidate Hypothesis" in brief_md or "Candidate Hypotheses" in brief_md,
+        "all_citations_valid": len(unknown) == 0 and len(covered) > 0,
+    }
+
+
 def render_offline_grounded_brief(findings: List[FindingRecord]) -> str:
     """Deterministic, 100% citation-grounded Executive Brief directly from verified JSON findings."""
     by_mod = {f.module: f for f in findings}
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    statuses = [classify_finding_status(f) for f in findings]
+    n_approved = sum(1 for s in statuses if s == "Approved")
+    n_review = sum(1 for s in statuses if s == "Needs Review")
 
     lines = [
         "# CausalPulse Executive Decision Brief",
-        f"_Generated: {ts}  |  Mode: Deterministic Offline Grounded Template  |  Verified Findings: {len(findings)}_",
+        (
+            f"_Generated: {ts}  |  Mode: Deterministic Offline Grounded Template  |  "
+            f"Verified Findings: {len(findings)} ({n_approved} Approved, {n_review} Needs Review)_"
+        ),
         "",
         "## 1. Executive Headline: Correlation vs. Causation",
     ]
@@ -65,8 +89,9 @@ def render_offline_grounded_brief(findings: List[FindingRecord]) -> str:
     if "m4_causal_psm_dowhy" in by_mod:
         f4 = by_mod["m4_causal_psm_dowhy"]
         ci_txt = f"[{f4.ci_95[0]*100:+.1f}pp, {f4.ci_95[1]*100:+.1f}pp]" if f4.ci_95 else "N/A"
+        badge = classify_finding_status(f4)
         lines.append(
-            f"- **Core Causal Finding (`[{f4.module}]`):** {f4.business_takeaway} "
+            f"- **Core Causal Finding (`[{f4.module}]` — {badge}):** {f4.business_takeaway} "
             f"(Naive: `{_fmt_pct(f4.naive_estimate)}` vs. Causal PSM: `{_fmt_pct(f4.causal_estimate)}`, "
             f"95% CI `{ci_txt}`, max post-match SMD `{f4.refutation_checks.covariate_balance_max_smd}`, "
             f"DoWhy placebo passed: `{f4.refutation_checks.placebo_treatment_passed}`)."
@@ -81,6 +106,7 @@ def render_offline_grounded_brief(findings: List[FindingRecord]) -> str:
     lines.extend(["", "## 2. Verified Evidence Across All 5 Analytical Pillars"])
     for f in findings:
         ctx = ", ".join(f.external_context_controlled) if f.external_context_controlled else "none"
+        badge = classify_finding_status(f)
         guard_parts = []
         if f.statistical_guardrail.p_value is not None:
             guard_parts.append(f"p={f.statistical_guardrail.p_value:.4g}")
@@ -88,8 +114,10 @@ def render_offline_grounded_brief(findings: List[FindingRecord]) -> str:
             guard_parts.append(f"FDR q={f.statistical_guardrail.fdr_adjusted_q:.4g}")
         if f.statistical_guardrail.bayesian_prob_positive is not None:
             guard_parts.append(f"P(lift>0)={f.statistical_guardrail.bayesian_prob_positive*100:.1f}%")
+        if f.refutation_checks.covariate_balance_max_smd is not None:
+            guard_parts.append(f"max SMD={f.refutation_checks.covariate_balance_max_smd:.4f}")
         guard_str = " | ".join(guard_parts) if guard_parts else "Diagnostic / Benchmark"
-        lines.append(f"### `[{f.module}]` — {f.method}")
+        lines.append(f"### `[{f.module}]` — {f.method} — **`{badge}`**")
         lines.append(f"- **Segment:** {f.segment}")
         lines.append(f"- **Context Controlled:** `{ctx}`")
         lines.append(f"- **Guardrails:** {guard_str}")
@@ -99,20 +127,24 @@ def render_offline_grounded_brief(findings: List[FindingRecord]) -> str:
     lines.extend(["## 3. Recommended Action Plan (ROI-Ranked)"])
     if "m5_causal_ml_uplift" in by_mod:
         f5 = by_mod["m5_causal_ml_uplift"]
-        lines.append(f"1. **Prioritize High-CATE SLA Protection (`[{f5.module}]`):** {f5.business_takeaway}")
+        lines.append(f"1. **Prioritize High-CATE SLA Protection (`[{f5.module}]` — {classify_finding_status(f5)}):** {f5.business_takeaway}")
     if "m4_causal_rdd_did" in by_mod:
         f4r = by_mod["m4_causal_rdd_did"]
-        lines.append(f"2. **Protect the Promised ETA = 0 Boundary (`[{f4r.module}]`):** {f4r.business_takeaway}")
+        lines.append(f"2. **Monitor the Promised ETA Boundary (`[{f4r.module}]` — {classify_finding_status(f4r)}):** {f4r.business_takeaway}")
+    if "m4_causal_did_strike" in by_mod:
+        f4d = by_mod["m4_causal_did_strike"]
+        lines.append(f"3. **Hedge Corridor Shock Exposure (`[{f4d.module}]` — {classify_finding_status(f4d)}):** {f4d.business_takeaway}")
     if "m3_stats_guardrails_fdr" in by_mod:
         f3 = by_mod["m3_stats_guardrails_fdr"]
-        lines.append(f"3. **Enforce FDR & Power Gates Before Escalating Alerts (`[{f3.module}]`):** {f3.business_takeaway}")
+        lines.append(f"4. **Enforce FDR & Power Gates Before Escalating Alerts (`[{f3.module}]` — {classify_finding_status(f3)}):** {f3.business_takeaway}")
 
     lines.extend(
         [
             "",
             "## 4. Candidate Hypotheses (Untested — Requires Next-Sprint Verification)",
-            "- _Candidate Hypothesis:_ Proactive SMS ETA updates during heavy rain alerts (`daily_precip_mm >= 15mm`) may partially offset customer dissatisfaction even when carrier transit slows.",
-            "- _Candidate Hypothesis:_ Dynamic SLA buffer padding in `Southeast` & `South` corridors ahead of national holidays may shift orders just left of the `ETA = 0` discontinuity.",
+            "- _Candidate Hypothesis:_ Proactive SMS ETA updates during heavy rain alerts (`daily_precip_mm >= 15mm` or elevated 3-day rolling rain) may partially offset customer dissatisfaction even when carrier transit slows.",
+            "- _Candidate Hypothesis:_ Rescuing at-risk packages before Day +2 late (rather than Day 0) may deliver higher marginal review savings on real Olist corridors.",
+            "- _Candidate Hypothesis:_ Dynamic SLA buffer padding in `Southeast` & `South` corridors ahead of national holidays may shift orders just left of the `ETA = 0` boundary.",
         ]
     )
     return "\n".join(lines).strip() + "\n"
@@ -150,6 +182,7 @@ def generate_executive_brief(
     findings_path: Path = FINDINGS_PATH,
     output_path: Path = BRIEF_PATH,
     provider_override: str | None = None,
+    api_key_override: str | None = None,
 ) -> Tuple[str, str]:
     """Generate citation-grounded Executive Brief via configured provider or offline fallback."""
     load_dotenv()
@@ -165,7 +198,7 @@ def generate_executive_brief(
     brief_md = ""
 
     if provider == "gemini":
-        key = os.getenv("GEMINI_API_KEY", "").strip()
+        key = (api_key_override or os.getenv("GEMINI_API_KEY", "")).strip()
         model = os.getenv("GEMINI_MODEL", "gemini-2.0-flash").strip()
         if key:
             try:
@@ -174,7 +207,7 @@ def generate_executive_brief(
             except Exception:
                 brief_md = ""
     elif provider == "openai":
-        key = os.getenv("OPENAI_API_KEY", "").strip()
+        key = (api_key_override or os.getenv("OPENAI_API_KEY", "")).strip()
         model = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
         if key:
             try:
@@ -190,9 +223,18 @@ def generate_executive_brief(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(brief_md, encoding="utf-8")
 
+    grounding_audit = verify_brief_grounding(brief_md, findings)
     DETAILS_DIR.mkdir(parents=True, exist_ok=True)
     (DETAILS_DIR / "m6_details.json").write_text(
-        json.dumps({"provider_requested": provider, "mode_used": used_mode, "n_findings_cited": len(findings)}, indent=2),
+        json.dumps(
+            {
+                "provider_requested": provider,
+                "mode_used": used_mode,
+                "n_findings_cited": grounding_audit["n_modules_cited"],
+                "grounding_audit": grounding_audit,
+            },
+            indent=2,
+        ),
         encoding="utf-8",
     )
     return brief_md, used_mode

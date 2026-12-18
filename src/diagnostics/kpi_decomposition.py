@@ -69,9 +69,11 @@ def run_m1(db_path: Path = DEFAULT_DB_PATH) -> List[FindingRecord]:
     try:
         df = con.execute(
             """
-            SELECT order_id, order_date, order_month, macro_region, category_group,
+            SELECT order_id, order_date, order_month, macro_region, customer_state, category_group,
                    value_tier, is_late_delivery, is_1_star_review, review_score,
-                   order_value_brl, is_rain_shock, is_national_holiday, is_strike_window
+                   order_value_brl, freight_ratio, distance_km, is_interstate,
+                   seller_dispatch_delay_days, carrier_transit_days, product_volume_cm3,
+                   is_boleto, is_rain_shock, is_national_holiday, is_strike_window
             FROM mart_orders_enriched
             """
         ).df()
@@ -107,16 +109,60 @@ def run_m1(db_path: Path = DEFAULT_DB_PATH) -> List[FindingRecord]:
         ),
     }
 
-    # Compare May-Jun 2018 (Strike Impact Window) vs. Jan-Apr 2018 (Pre-Strike Baseline)
+    # Track 1 11-parameter operational diagnostics (seller vs. carrier delay, route, box, boleto)
+    def _safe_mean(series: pd.Series, digits: int = 2) -> float:
+        clean = pd.to_numeric(series, errors="coerce").dropna()
+        return round(float(clean.mean()), digits) if len(clean) else 0.0
+
+    operational_diagnostics = {
+        "avg_seller_dispatch_delay_days": _safe_mean(df["seller_dispatch_delay_days"], 2),
+        "avg_carrier_transit_days": _safe_mean(df["carrier_transit_days"], 2),
+        "pct_seller_late_handoff": round(
+            float((pd.to_numeric(df["seller_dispatch_delay_days"], errors="coerce") > 0).mean() * 100.0), 1
+        ),
+        "avg_distance_km": _safe_mean(df["distance_km"], 1),
+        "interstate_share_pct": round(float(df["is_interstate"].mean() * 100.0), 1),
+        "avg_product_volume_cm3": _safe_mean(df["product_volume_cm3"], 0),
+        "avg_order_value_brl": _safe_mean(df["order_value_brl"], 2),
+        "avg_freight_ratio": _safe_mean(df["freight_ratio"], 3),
+        "boleto_share_pct": round(float(df["is_boleto"].mean() * 100.0), 1),
+    }
+
+    def _decompose_window(
+        label: str, base_start: str, base_end: str, shock_start: str, shock_end: str
+    ) -> Dict[str, object] | None:
+        b = df[(df["order_date"] >= base_start) & (df["order_date"] <= base_end)]
+        s = df[(df["order_date"] >= shock_start) & (df["order_date"] <= shock_end)]
+        if len(b) < 50 or len(s) < 50:
+            return None
+        r_dec = kitagawa_mix_shift(b, s, "macro_region")
+        s_dec = kitagawa_mix_shift(b, s, "customer_state")
+        c_dec = kitagawa_mix_shift(b, s, "category_group")
+        dt = float(s["is_1_star_review"].mean() - b["is_1_star_review"].mean())
+        return {
+            "label": label,
+            "baseline": f"{base_start} to {base_end}",
+            "shock": f"{shock_start} to {shock_end}",
+            "baseline_1_star_rate": round(float(b["is_1_star_review"].mean()), 4),
+            "shock_1_star_rate": round(float(s["is_1_star_review"].mean()), 4),
+            "delta_total": round(dt, 4),
+            "rate_effect_total": round(float(r_dec["rate_effect"].sum()), 4),
+            "mix_effect_total": round(float(r_dec["mix_effect"].sum()), 4),
+            "region_decomposition": r_dec.round(5).to_dict(orient="records"),
+            "state_decomposition": s_dec.round(5).to_dict(orient="records"),
+            "category_decomposition": c_dec.round(5).to_dict(orient="records"),
+        }
+
+    # Compare May-Jun 2018 (Strike Window) vs. Jan-Apr 2018 (Pre-Strike Baseline)
     df_base = df[(df["order_date"] >= "2018-01-01") & (df["order_date"] <= "2018-04-30")]
     df_shock = df[(df["order_date"] >= "2018-05-15") & (df["order_date"] <= "2018-06-15")]
     if len(df_base) < 50 or len(df_shock) < 50:
-        # Fallback split by median date if custom data range differs
         med = df["order_date"].median()
         df_base = df[df["order_date"] < med]
         df_shock = df[df["order_date"] >= med]
 
     region_decomp = kitagawa_mix_shift(df_base, df_shock, "macro_region")
+    state_decomp = kitagawa_mix_shift(df_base, df_shock, "customer_state")
     cat_decomp = kitagawa_mix_shift(df_base, df_shock, "category_group")
 
     delta_total = float(df_shock["is_1_star_review"].mean() - df_base["is_1_star_review"].mean())
@@ -125,10 +171,21 @@ def run_m1(db_path: Path = DEFAULT_DB_PATH) -> List[FindingRecord]:
     top_region = region_decomp.loc[region_decomp["total_contribution"].abs().idxmax()]
     top_cat = cat_decomp.loc[cat_decomp["total_contribution"].abs().idxmax()]
 
+    window_presets: Dict[str, object] = {}
+    for preset_key, args in [
+        ("may_2018_strike", ("May-Jun 2018 Strike vs. Jan-Apr 2018", "2018-01-01", "2018-04-30", "2018-05-15", "2018-06-15")),
+        ("feb_mar_2018_correios", ("Feb-Mar 2018 Correios Crisis vs. Aug-Oct 2017", "2017-08-01", "2017-10-31", "2018-02-01", "2018-03-31")),
+        ("nov_2017_black_friday", ("Nov 2017 Black Friday vs. Aug-Oct 2017", "2017-08-01", "2017-10-31", "2017-11-15", "2017-12-10")),
+    ]:
+        res_w = _decompose_window(*args)
+        if res_w is not None:
+            window_presets[preset_key] = res_w
+
     # Save rich details for Tab 1 Streamlit visualizations
     DETAILS_DIR.mkdir(parents=True, exist_ok=True)
     details_payload: Dict[str, object] = {
         "kpi_tree": kpi_tree,
+        "operational_diagnostics": operational_diagnostics,
         "comparison_windows": {
             "baseline": "2018-01-01 to 2018-04-30",
             "shock": "2018-05-15 to 2018-06-15",
@@ -139,7 +196,9 @@ def run_m1(db_path: Path = DEFAULT_DB_PATH) -> List[FindingRecord]:
             "mix_effect_total": round(mix_effect_total, 4),
         },
         "region_decomposition": region_decomp.round(5).to_dict(orient="records"),
+        "state_decomposition": state_decomp.round(5).to_dict(orient="records"),
         "category_decomposition": cat_decomp.round(5).to_dict(orient="records"),
+        "window_presets": window_presets,
     }
     (DETAILS_DIR / "m1_details.json").write_text(json.dumps(details_payload, indent=2), encoding="utf-8")
 
@@ -152,9 +211,9 @@ def run_m1(db_path: Path = DEFAULT_DB_PATH) -> List[FindingRecord]:
             "Which regions and product categories drove the May-June 2018 1-star review shift, "
             "and was it true within-segment rate change or segment volume mix-shift?"
         ),
-        method="KPI Tree + Exact Kitagawa Mix-Shift Decomposition",
+        method="KPI Tree + Exact Kitagawa Mix-Shift Decomposition (Region/State/Category)",
         segment=f"{top_region['macro_region']} (Top Category: {top_cat['category_group']})",
-        external_context_controlled=["may_2018_strike_window", "region_volume_mix_shift"],
+        external_context_controlled=["may_2018_strike_window", "region_volume_mix_shift", "all_27_states_weather"],
         naive_estimate=round(naive_gap, 4),
         causal_estimate=round(delta_total, 4),
         ci_95=None,
@@ -164,7 +223,10 @@ def run_m1(db_path: Path = DEFAULT_DB_PATH) -> List[FindingRecord]:
             f"Overall 1-star review rate {direction_verb} by {delta_total * 100:+.1f}pp in the May-June 2018 window "
             f"({rate_share_pct:.0f}% driven by true within-segment {rate_driver_label} vs. volume mix-shift). "
             f"{top_region['macro_region']} contributed {top_region['total_contribution'] * 100:+.2f}pp of the shift, "
-            f"while late deliveries account for {kpi_tree['late_share_of_all_1_stars'] * 100:.1f}% of all 1-star reviews."
+            f"while late deliveries account for {kpi_tree['late_share_of_all_1_stars'] * 100:.1f}% of all 1-star reviews "
+            f"(avg distance {operational_diagnostics['avg_distance_km']:.0f} km, avg carrier transit "
+            f"{operational_diagnostics['avg_carrier_transit_days']:.1f}d vs. seller dispatch "
+            f"{operational_diagnostics['avg_seller_dispatch_delay_days']:+.1f}d)."
         ),
     )
     return [finding]

@@ -43,6 +43,8 @@ CAUSAL_DAG_DOT = """
 digraph {
     daily_precip_mm -> is_late_delivery;
     daily_precip_mm -> is_1_star_review;
+    rolling_3day_rain_mm -> is_late_delivery;
+    rolling_3day_rain_mm -> is_1_star_review;
     is_rain_shock -> is_late_delivery;
     is_rain_shock -> is_1_star_review;
     is_national_holiday -> is_late_delivery;
@@ -55,6 +57,8 @@ digraph {
     is_high_value -> is_1_star_review;
     freight_share -> is_late_delivery;
     freight_share -> is_1_star_review;
+    distance_km -> is_late_delivery;
+    distance_km -> is_1_star_review;
     promised_delivery_days -> is_late_delivery;
     promised_delivery_days -> is_1_star_review;
     is_late_delivery -> is_1_star_review;
@@ -63,24 +67,26 @@ digraph {
 
 CONFOUNDERS = [
     "daily_precip_mm",
+    "rolling_3day_rain_mm",
     "is_rain_shock",
     "is_national_holiday",
     "is_black_friday_window",
     "is_strike_window",
     "is_high_value",
     "freight_share",
+    "distance_km",
     "promised_delivery_days",
 ]
 
 DAG_NODES = [
-    {"id": "is_rain_shock", "label": "Daily Rain Shock (W)", "role": "Confounder", "x": 0.0, "y": 1.0},
+    {"id": "is_rain_shock", "label": "Daily & 3-Day Rain (W)", "role": "Confounder", "x": 0.0, "y": 1.0},
     {"id": "is_national_holiday", "label": "Holiday / Black Friday (W)", "role": "Confounder", "x": 0.35, "y": 1.0},
     {"id": "is_strike_window", "label": "May 2018 Strike (W)", "role": "Confounder", "x": 0.70, "y": 1.0},
-    {"id": "is_high_value", "label": "Order Value & Freight (W)", "role": "Confounder", "x": 1.0, "y": 1.0},
+    {"id": "is_high_value", "label": "Value, Freight & Distance (W)", "role": "Confounder", "x": 1.0, "y": 1.0},
     {"id": "is_late_delivery", "label": "Late Delivery (T)", "role": "Treatment", "x": 0.20, "y": 0.35},
     {"id": "is_1_star_review", "label": "1-Star Review (Y)", "role": "Outcome", "x": 0.80, "y": 0.35},
-    {"id": "support_ticket", "label": "Support Ticket (Mediator - Excluded)", "role": "Mediator", "x": 0.50, "y": 0.05},
-    {"id": "order_refunded", "label": "Order Refund (Collider - Excluded)", "role": "Collider", "x": 0.50, "y": -0.20},
+    {"id": "support_ticket", "label": "Delay Severity / Escalation (Mediator - Excluded)", "role": "Mediator", "x": 0.50, "y": 0.05},
+    {"id": "order_refunded", "label": "Order Refund / Dispute (Collider - Excluded)", "role": "Collider", "x": 0.50, "y": -0.20},
 ]
 
 DAG_EDGES = [
@@ -112,20 +118,32 @@ def _compute_smd(df_t: pd.DataFrame, df_c: pd.DataFrame, cols: List[str]) -> Dic
 
 
 def run_psm(df: pd.DataFrame) -> Dict[str, object]:
-    """1:1 Nearest-Neighbor Propensity Score Matching on logit(e(W)) with balance checks."""
+    """1:1 Nearest-Neighbor Propensity Score Matching on logit(e(W)) with overlap & balance checks."""
     work = df[CONFOUNDERS + ["is_late_delivery", "is_1_star_review"]].dropna().copy()
     X = work[CONFOUNDERS].to_numpy(dtype=float)
     X_std = (X - X.mean(axis=0)) / np.maximum(X.std(axis=0), 1e-6)
     T = work["is_late_delivery"].to_numpy(dtype=int)
 
-    ps_clf = LogisticRegression(max_iter=500, C=1.0).fit(X_std, T)
-    ps = np.clip(ps_clf.predict_proba(X_std)[:, 1], 0.02, 0.98)
+    ps_clf = LogisticRegression(max_iter=500, C=1.0, random_state=42).fit(X_std, T)
+    ps_raw = ps_clf.predict_proba(X_std)[:, 1]
+    ps = np.clip(ps_raw, 0.02, 0.98)
     work["ps"] = ps
     work["logit_ps"] = np.log(ps / (1.0 - ps))
+
+    # Propensity overlap diagnostics (before trimming)
+    in_support_all = (ps_raw >= 0.05) & (ps_raw <= 0.95)
+    t_mask = work["is_late_delivery"].to_numpy() == 1
+    c_mask = ~t_mask
+    overlap_treated_pct = float(in_support_all[t_mask].mean() * 100.0) if t_mask.any() else 0.0
+    overlap_control_pct = float(in_support_all[c_mask].mean() * 100.0) if c_mask.any() else 0.0
+    overlap_overall_pct = float(in_support_all.mean() * 100.0)
 
     # Common support trim
     treated = work[(work["is_late_delivery"] == 1) & (work["ps"].between(0.05, 0.95))].reset_index(drop=True)
     control = work[(work["is_late_delivery"] == 0) & (work["ps"].between(0.05, 0.95))].reset_index(drop=True)
+    if len(treated) < 25 or len(control) < 25:
+        treated = work[work["is_late_delivery"] == 1].reset_index(drop=True)
+        control = work[work["is_late_delivery"] == 0].reset_index(drop=True)
 
     smd_before = _compute_smd(treated, control, CONFOUNDERS)
 
@@ -150,6 +168,14 @@ def run_psm(df: pd.DataFrame) -> Dict[str, object]:
         "se": round(se, 4),
         "ci_95": (round(ci_lo, 4), round(ci_hi, 4)),
         "p_value": round(p_val, 6),
+        "overlap": {
+            "n_treated_in_support": int(len(treated)),
+            "n_control_in_support": int(len(control)),
+            "pct_treated_in_005_095": round(overlap_treated_pct, 1),
+            "pct_control_in_005_095": round(overlap_control_pct, 1),
+            "pct_overall_in_005_095": round(overlap_overall_pct, 1),
+            "min_25_per_arm_passed": bool(len(treated) >= 25 and len(control) >= 25),
+        },
         "smd_before": smd_before,
         "smd_after": smd_after,
         "max_smd_before": round(max(smd_before.values()), 4),
@@ -160,10 +186,10 @@ def run_psm(df: pd.DataFrame) -> Dict[str, object]:
 def run_did_strike(df: pd.DataFrame) -> Dict[str, object]:
     """Difference-in-Differences around May 2018 Strike (Southeast/South vs. Other regions)."""
     sub = df[(df["order_date"] >= "2018-04-01") & (df["order_date"] <= "2018-06-07")].copy()
-    if len(sub) < 100 or sub["is_strike_post_period"].nunique() < 2:
-        # Fallback if custom dataset date window doesn't cover May 2018
+    if len(sub) < 100 or sub["is_strike_post_period"].nunique() < 2 or sub["is_strike_exposed_region"].nunique() < 2:
         return {
             "did_estimate": 0.0,
+            "naive_shift": 0.0,
             "ci_95": (0.0, 0.0),
             "p_value": 1.0,
             "n_obs": int(len(sub)),
@@ -188,6 +214,10 @@ def run_did_strike(df: pd.DataFrame) -> Dict[str, object]:
     est = float(ols.params["did_interaction"])
     ci = ols.conf_int().loc["did_interaction"]
     p_val = float(ols.pvalues["did_interaction"])
+    naive_shift = float(
+        sub.loc[sub["is_strike_post_period"] == 1, "is_1_star_review"].mean()
+        - sub.loc[sub["is_strike_post_period"] == 0, "is_1_star_review"].mean()
+    )
 
     group_means = (
         sub.groupby(["is_strike_exposed_region", "is_strike_post_period"], as_index=False)
@@ -197,6 +227,7 @@ def run_did_strike(df: pd.DataFrame) -> Dict[str, object]:
     )
     return {
         "did_estimate": round(est, 4),
+        "naive_shift": round(naive_shift, 4),
         "ci_95": (round(float(ci.iloc[0]), 4), round(float(ci.iloc[1]), 4)),
         "p_value": round(p_val, 6),
         "n_obs": int(len(sub)),
@@ -204,34 +235,55 @@ def run_did_strike(df: pd.DataFrame) -> Dict[str, object]:
     }
 
 
-def run_rdd_eta_cutoff(df: pd.DataFrame, bandwidth: int = 7) -> Dict[str, object]:
-    """Local linear Regression Discontinuity around delivery ETA cutoff (`eta_error_days = 0`)."""
+def _fit_rdd_bw(df: pd.DataFrame, bandwidth: int) -> tuple[float, tuple[float, float], float, int]:
     sub = df[(df["eta_error_days"] >= -bandwidth) & (df["eta_error_days"] <= bandwidth)].copy()
     sub["treated"] = (sub["eta_error_days"] > 0).astype(float)
     sub["run_var"] = sub["eta_error_days"].astype(float)
     sub["interaction"] = sub["treated"] * sub["run_var"]
-
-    X = sm.add_constant(sub[["treated", "run_var", "interaction", "is_rain_shock", "is_national_holiday"]])
+    X = sm.add_constant(
+        sub[["treated", "run_var", "interaction", "is_rain_shock", "is_national_holiday"]],
+        has_constant="add",
+    )
     y = sub["is_1_star_review"].astype(float)
     ols = sm.OLS(y, X).fit(cov_type="HC3")
     jump = float(ols.params["treated"])
     ci = ols.conf_int().loc["treated"]
     p_val = float(ols.pvalues["treated"])
+    return round(jump, 4), (round(float(ci.iloc[0]), 4), round(float(ci.iloc[1]), 4)), round(p_val, 6), int(len(sub))
 
-    bins = (
+
+def run_rdd_eta_cutoff(df: pd.DataFrame, bandwidth: int = 7) -> Dict[str, object]:
+    """Local linear Regression Discontinuity around delivery ETA cutoff (`eta_error_days = 0`)."""
+    jump, ci, p_val, n_obs = _fit_rdd_bw(df, bandwidth)
+    sub = df[(df["eta_error_days"] >= -bandwidth) & (df["eta_error_days"] <= bandwidth)].copy()
+    bins_df = (
         sub.groupby("eta_error_days", as_index=False)
         .agg(one_star_rate=("is_1_star_review", "mean"), n_orders=("order_id", "size"))
         .sort_values("eta_error_days")
         .round(4)
-        .to_dict(orient="records")
     )
+    rate_map = {int(r["eta_error_days"]): float(r["one_star_rate"]) for _, r in bins_df.iterrows()}
+    day_cliff = {
+        "day_0_rate": rate_map.get(0),
+        "day_1_rate": rate_map.get(1),
+        "day_2_rate": rate_map.get(2),
+        "day_3_rate": rate_map.get(3),
+    }
+
+    bw_sensitivity = []
+    for bw in (5, 7, 10):
+        j, c, pv, nb = _fit_rdd_bw(df, bw)
+        bw_sensitivity.append({"bandwidth_days": bw, "n_obs": nb, "rdd_jump": j, "ci_low": c[0], "ci_high": c[1], "p_value": pv})
+
     return {
         "bandwidth_days": bandwidth,
-        "n_obs_in_bandwidth": int(len(sub)),
-        "rdd_jump": round(jump, 4),
-        "ci_95": (round(float(ci.iloc[0]), 4), round(float(ci.iloc[1]), 4)),
-        "p_value": round(p_val, 6),
-        "bins": bins,
+        "n_obs_in_bandwidth": n_obs,
+        "rdd_jump": jump,
+        "ci_95": ci,
+        "p_value": p_val,
+        "day_cliff": day_cliff,
+        "bandwidth_sensitivity": bw_sensitivity,
+        "bins": bins_df.to_dict(orient="records"),
     }
 
 
@@ -300,7 +352,7 @@ def run_m4(db_path: Path = DEFAULT_DB_PATH) -> List[FindingRecord]:
     """Execute M4 causal inference engine (DAG, PSM, DiD, RDD, DoWhy refuters)."""
     con = duckdb.connect(str(db_path), read_only=True)
     try:
-        df = con.execute("SELECT * FROM mart_causal_panel").df()
+        df = con.execute("SELECT * FROM mart_causal_panel ORDER BY order_id").df()
     finally:
         con.close()
 
@@ -334,23 +386,24 @@ def run_m4(db_path: Path = DEFAULT_DB_PATH) -> List[FindingRecord]:
         module="m4_causal_psm_dowhy",
         business_question=(
             "What is the true causal effect of late delivery on 1-star review probability after "
-            "controlling for daily rainstorms, holidays, the May 2018 strike, and order attributes?"
+            "controlling for daily & 3-day rolling rainstorms, holidays, strike, distance, and order attributes?"
         ),
         method="Domain DAG + 1:1 Propensity Score Matching (PSM) + DoWhy Backdoor & Placebo Refuter",
         segment="All Delivered Orders (Common Support Matched Sample)",
         external_context_controlled=[
             "daily_precip_mm",
+            "rolling_3day_rain_mm",
             "is_rain_shock",
             "is_national_holiday",
             "is_black_friday_window",
             "is_strike_window",
+            "distance_km",
         ],
         naive_estimate=round(naive_diff, 4),
         causal_estimate=psm["att"],
         ci_95=psm["ci_95"],
         statistical_guardrail=StatisticalGuardrail(
             p_value=psm["p_value"],
-            fdr_adjusted_q=psm["p_value"],
             bayesian_prob_positive=0.999 if psm["att"] > 0 and psm["p_value"] < 0.001 else 0.95,
         ),
         refutation_checks=RefutationChecks(
@@ -359,32 +412,59 @@ def run_m4(db_path: Path = DEFAULT_DB_PATH) -> List[FindingRecord]:
             covariate_balance_max_smd=psm["max_smd_after"],
         ),
         business_takeaway=(
-            f"Naive correlation estimated a {naive_diff * 100:+.1f}pp jump in 1-star reviews from late deliveries, "
-            f"overstating internal carrier blame by {overstatement_pct:+.1f}% due to storm/holiday/strike confounding. "
-            f"After PSM matching ({psm['n_matched_pairs']:,} pairs, max SMD reduced {psm['max_smd_before']:.2f} -> "
-            f"{psm['max_smd_after']:.2f}), the true causal effect is {psm['att'] * 100:+.1f}pp "
-            f"(DoWhy ATE = {dowhy_res['dowhy_ate'] * 100:+.1f}pp; placebo collapsed to {dowhy_res['placebo_new_effect'] * 100:+.2f}pp)."
+            f"Naive correlation estimated a {naive_diff * 100:+.1f}pp jump in 1-star reviews from late deliveries "
+            f"({overstatement_pct:+.1f}% vs. matched causal effect). After 1:1 PSM matching ({psm['n_matched_pairs']:,} pairs, "
+            f"max SMD reduced {psm['max_smd_before']:.2f} -> {psm['max_smd_after']:.2f}), the true causal effect is "
+            f"{psm['att'] * 100:+.1f}pp (DoWhy ATE = {dowhy_res['dowhy_ate'] * 100:+.1f}pp; "
+            f"placebo collapsed to {dowhy_res['placebo_new_effect'] * 100:+.2f}pp)."
         ),
     )
 
+    f_did = FindingRecord(
+        module="m4_causal_did_strike",
+        business_question=(
+            "How strongly did the May 2018 Brazil truckers' strike increase 1-star reviews in "
+            "highway-exposed Southeast/South corridors relative to other regions?"
+        ),
+        method="Difference-in-Differences (OLS + HC3 SE, Apr-Jun 2018)",
+        segment="Southeast & South Corridors (vs. Other Regions)",
+        external_context_controlled=["is_rain_shock", "is_national_holiday", "may_2018_strike_window"],
+        naive_estimate=did["naive_shift"],
+        causal_estimate=did["did_estimate"],
+        ci_95=did["ci_95"],
+        statistical_guardrail=StatisticalGuardrail(p_value=did["p_value"]),
+        refutation_checks=RefutationChecks(),
+        business_takeaway=(
+            f"DiD (n={did['n_obs']:,}) isolates the May 2018 strike-corridor lift at "
+            f"{did['did_estimate'] * 100:+.1f}pp (95% CI [{did['ci_95'][0] * 100:+.1f}pp, "
+            f"{did['ci_95'][1] * 100:+.1f}pp], p={did['p_value']:.4f}) vs. naive before/after shift "
+            f"of {did['naive_shift'] * 100:+.1f}pp."
+        ),
+    )
+
+    dc = rdd["day_cliff"]
+    cliff_note = ""
+    if dc.get("day_0_rate") is not None and dc.get("day_2_rate") is not None:
+        cliff_note = (
+            f" — Day 0 is {dc['day_0_rate']*100:.1f}%, climbing to {dc['day_2_rate']*100:.1f}% by Day +2"
+        )
     rdd_phrase = (
         f"crossing from on-time to late causes an immediate {rdd['rdd_jump'] * 100:+.1f}pp jump in 1-star reviews "
         f"(p={rdd['p_value']:.4f})"
         if rdd["p_value"] < 0.05
         else (
             f"the local step right at Day 0 is {rdd['rdd_jump'] * 100:+.1f}pp (p={rdd['p_value']:.4f}, "
-            f"not a sharp Day-0 step — dissatisfaction accelerates steeply from Day +2 onward)"
+            f"not a sharp Day-0 step{cliff_note})"
         )
     )
     f_rdd = FindingRecord(
         module="m4_causal_rdd_did",
         business_question=(
-            "Does crossing the promised delivery boundary (ETA = 0) create a sharp local jump in 1-star reviews (RDD), "
-            "and how strongly did the May 2018 strike shock exposed regions (DiD)?"
+            "Does crossing the promised delivery boundary (ETA = 0) create a sharp local jump in 1-star reviews (RDD)?"
         ),
-        method="Sharp Local-Linear RDD (ETA = 0, +-7d) + Strike Difference-in-Differences (DiD)",
-        segment="Orders Near Promised ETA Boundary (+-7 days) & May 2018 Strike Window",
-        external_context_controlled=["is_rain_shock", "is_national_holiday", "may_2018_strike_window"],
+        method="Sharp Local-Linear RDD (ETA = 0, +-7d, bandwidth sensitivity +-5/7/10d)",
+        segment="Orders Near Promised ETA Boundary (+-7 days)",
+        external_context_controlled=["is_rain_shock", "is_national_holiday"],
         naive_estimate=round(naive_diff, 4),
         causal_estimate=rdd["rdd_jump"],
         ci_95=rdd["ci_95"],
@@ -396,11 +476,11 @@ def run_m4(db_path: Path = DEFAULT_DB_PATH) -> List[FindingRecord]:
         ),
         business_takeaway=(
             f"Right at the promised delivery cutoff (ETA = 0, n={rdd['n_obs_in_bandwidth']:,} within +-7 days), "
-            f"{rdd_phrase}. Separately, DiD shows the May 2018 strike added {did['did_estimate'] * 100:+.1f}pp "
-            f"extra 1-star risk in strike-exposed Southeast/South corridors."
+            f"{rdd_phrase}. Separately, DiD shows the May 2018 strike shifted Southeast/South risk by "
+            f"{did['did_estimate'] * 100:+.1f}pp (p={did['p_value']:.4f})."
         ),
     )
-    return [f_psm, f_rdd]
+    return [f_psm, f_did, f_rdd]
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
--- M2 Upstream Mart: Daily KPI Time Series + Weather/Holiday/Strike + Monthly FRED Macro
+-- M2 Upstream Mart: Daily KPI Time Series + Buyer/Seller Weather + 3-Day Rolling Rain + Monthly FRED Macro
 -- NOTE: Monthly FRED macroeconomic indicators live ONLY here (time-series forecasting &
 -- executive context), never in order-level PSM/DML matching, to avoid seasonal collinearity.
 
@@ -13,7 +13,12 @@ WITH daily_orders AS (
         AVG(CAST(is_1_star_review AS DOUBLE)) AS one_star_rate,
         AVG(CAST(is_late_delivery AS DOUBLE)) AS late_delivery_rate,
         AVG(CAST(eta_error_days AS DOUBLE)) AS avg_eta_error_days,
+        AVG(CAST(seller_dispatch_delay_days AS DOUBLE)) AS avg_seller_dispatch_delay_days,
+        AVG(CAST(carrier_transit_days AS DOUBLE)) AS avg_carrier_transit_days,
+        AVG(CAST(distance_km AS DOUBLE)) AS avg_distance_km,
         AVG(daily_precip_mm) AS avg_precip_mm,
+        AVG(seller_precip_mm) AS avg_seller_precip_mm,
+        AVG(rolling_3day_rain_mm) AS avg_rolling_3day_rain_mm,
         AVG(daily_temp_max_c) AS avg_temp_max_c,
         AVG(CAST(is_rain_shock AS DOUBLE)) AS rain_shock_share,
         MAX(is_rain_shock) AS any_rain_shock,
@@ -32,7 +37,12 @@ SELECT
     d.one_star_rate,
     d.late_delivery_rate,
     d.avg_eta_error_days,
+    d.avg_seller_dispatch_delay_days,
+    d.avg_carrier_transit_days,
+    d.avg_distance_km,
     d.avg_precip_mm,
+    d.avg_seller_precip_mm,
+    d.avg_rolling_3day_rain_mm,
     d.avg_temp_max_c,
     d.rain_shock_share,
     d.any_rain_shock,

@@ -251,6 +251,24 @@ def run_m3(db_path: Path = DEFAULT_DB_PATH) -> List[FindingRecord]:
     n_bonf_sig = int(slices_df["passes_bonferroni"].sum())
     n_underpowered = int(slices_df["is_underpowered"].sum())
 
+    # Multi-MDE power sensitivity (+3pp, +5pp, +10pp)
+    mde_sensitivity = []
+    for mde_val in (0.03, 0.05, 0.10):
+        powered = 0
+        for row in slice_rows:
+            pw, _ = compute_slice_power(p0=row["rate_ontime"], n_late=row["n_late"], n_ontime=row["n_ontime"], mde=mde_val)
+            if pw >= 0.80:
+                powered += 1
+        mde_sensitivity.append(
+            {
+                "mde_pp": f"+{int(round(mde_val * 100))}pp",
+                "mde": mde_val,
+                "powered_slices": powered,
+                "underpowered_slices": max(n_slices - powered, 0),
+                "powered_pct": round((powered / max(n_slices, 1)) * 100.0, 1),
+            }
+        )
+
     # Save details for Streamlit Tab 3
     DETAILS_DIR.mkdir(parents=True, exist_ok=True)
     details_payload: Dict[str, object] = {
@@ -263,6 +281,7 @@ def run_m3(db_path: Path = DEFAULT_DB_PATH) -> List[FindingRecord]:
             "n_underpowered_slices": n_underpowered,
             "mde_threshold": 0.05,
         },
+        "mde_sensitivity": mde_sensitivity,
         "overall_bayesian": overall_bayes,
         "synthetic_benchmark": bench,
         "synthetic_dataset_ground_truth": synth_gt_meta,
@@ -320,6 +339,25 @@ def run_m3(db_path: Path = DEFAULT_DB_PATH) -> List[FindingRecord]:
         ),
     )
     return [f_guardrail, f_bench]
+
+
+def backfill_fdr_on_findings(findings: List[FindingRecord]) -> List[FindingRecord]:
+    """Apply Benjamini-Hochberg FDR across causal findings that carry a p-value (Track 3 -> Track 4 handoff)."""
+    idx_with_p = [
+        i
+        for i, f in enumerate(findings)
+        if f.module.startswith("m4_") and f.statistical_guardrail.p_value is not None
+    ]
+    if len(idx_with_p) >= 2:
+        pvals = [float(findings[i].statistical_guardrail.p_value) for i in idx_with_p]
+        _, qvals, _, _ = multipletests(pvals, alpha=0.05, method="fdr_bh")
+        for idx, qv in zip(idx_with_p, qvals):
+            findings[idx].statistical_guardrail.fdr_adjusted_q = round(float(qv), 6)
+    elif len(idx_with_p) == 1:
+        idx = idx_with_p[0]
+        if findings[idx].statistical_guardrail.fdr_adjusted_q is None:
+            findings[idx].statistical_guardrail.fdr_adjusted_q = findings[idx].statistical_guardrail.p_value
+    return findings
 
 
 if __name__ == "__main__":

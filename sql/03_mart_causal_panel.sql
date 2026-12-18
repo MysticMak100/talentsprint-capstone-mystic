@@ -1,7 +1,8 @@
 -- M3 & M4 Upstream Mart: Clean Order-Level Causal Panel
 -- DAG Guardrail: Includes ONLY Treatment (T), Outcome (Y), Pre-Treatment Covariates (X),
 -- and Daily External Confounders (W). Explicitly excludes post-treatment mediators/colliders
--- and monthly FRED macro series to protect causal identification.
+-- (seller_dispatch_delay_days, carrier_transit_days, refunds, review text) and monthly FRED
+-- macro series to protect causal identification.
 
 CREATE OR REPLACE VIEW mart_causal_panel AS
 SELECT
@@ -10,9 +11,13 @@ SELECT
     order_month,
     macro_region,
     customer_state,
+    seller_state,
+    is_interstate,
     customer_city,
     category_group,
     value_tier,
+    payment_type,
+    is_boleto,
     -- Treatment (T) & RDD running variable
     is_late_delivery,
     eta_error_days,
@@ -21,18 +26,23 @@ SELECT
     review_score,
     -- Daily External Confounders (W)
     daily_precip_mm,
+    seller_precip_mm,
+    rolling_3day_rain_mm,
     daily_temp_max_c,
     is_rain_shock,
     is_national_holiday,
     is_black_friday_window,
     is_strike_window,
-    -- Pre-Treatment Order Covariates (X)
+    -- Pre-Treatment Order & Route Covariates (X)
     order_value_brl,
     freight_value_brl,
     freight_value_brl / NULLIF(order_value_brl, 0) AS freight_share,
+    freight_ratio,
     is_high_value,
     item_count,
     avg_weight_g,
+    product_volume_cm3,
+    COALESCE(distance_km, 500.0) AS distance_km,
     promised_delivery_days,
     max_installments,
     is_weekend,

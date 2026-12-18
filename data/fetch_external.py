@@ -24,9 +24,7 @@ TODO(full-solution — Track 1):
 from __future__ import annotations
 
 import io
-import time
 from datetime import date, timedelta
-from pathlib import Path
 from typing import Dict
 
 import numpy as np
@@ -42,12 +40,13 @@ from src.common.config import (
     START_DATE,
     STRIKE_END,
     STRIKE_START,
-    TOP_BR_CITIES,
+    WEATHER_LOCATIONS,
 )
 
 # Historical Brazilian national holidays (2016-2018) used for offline fallback
 FALLBACK_BR_HOLIDAYS = {
     # 2016
+    "2016-09-07": "Independencia do Brasil",
     "2016-10-12": "Nossa Senhora Aparecida",
     "2016-11-02": "Finados",
     "2016-11-15": "Proclamacao da Republica",
@@ -75,12 +74,26 @@ FALLBACK_BR_HOLIDAYS = {
 }
 
 
+def _add_rolling_rain(df: pd.DataFrame) -> pd.DataFrame:
+    """Compute 3-day cumulative rainfall per (city, state) for flooding/roadblock buildup."""
+    if df.empty:
+        df["rolling_3day_rain_mm"] = pd.Series(dtype=float)
+        return df
+    out = df.sort_values(["state", "city", "weather_date"]).reset_index(drop=True)
+    out["rolling_3day_rain_mm"] = (
+        out.groupby(["state", "city"])["precipitation_mm"]
+        .transform(lambda s: s.rolling(3, min_periods=1).sum())
+        .round(2)
+    )
+    return out
+
+
 def _build_offline_weather() -> pd.DataFrame:
-    """Generate realistic Brazil seasonal daily weather fallback (Southern Hemisphere wet summer)."""
+    """Generate realistic Brazil seasonal daily weather fallback across all 28 locations."""
     rng = np.random.default_rng(42)
     dates = pd.date_range(START_DATE, END_DATE, freq="D")
     rows = []
-    for c in TOP_BR_CITIES:
+    for c in WEATHER_LOCATIONS:
         doy = dates.dayofyear.to_numpy()
         # Southern Hemisphere summer rain peak (Dec-Mar) + realistic tropical storm bursts
         seasonal_rain_prob = 0.22 + 0.16 * np.cos(2 * np.pi * (doy - 25) / 365.0)
@@ -106,11 +119,11 @@ def _build_offline_weather() -> pd.DataFrame:
                     "temp_min_c": round(float(tmin), 2),
                 }
             )
-    return pd.DataFrame(rows)
+    return _add_rolling_rain(pd.DataFrame(rows))
 
 
 def fetch_weather_daily(skip_api: bool = False, refresh_cache: bool = False) -> tuple[pd.DataFrame, str]:
-    """Fetch daily historical weather for top Brazilian cities from Open-Meteo Archive API."""
+    """Fetch daily historical weather for all 27 Brazilian state capitals + Campinas from Open-Meteo."""
     out_path = EXTERNAL_DATA_DIR / "weather_daily.parquet"
     cache_path = EXTERNAL_CACHE_DIR / "weather_daily.parquet"
     EXTERNAL_DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -120,20 +133,22 @@ def fetch_weather_daily(skip_api: bool = False, refresh_cache: bool = False) -> 
         try:
             url = "https://archive-api.open-meteo.com/v1/archive"
             params = {
-                "latitude": ",".join(str(c["lat"]) for c in TOP_BR_CITIES),
-                "longitude": ",".join(str(c["lon"]) for c in TOP_BR_CITIES),
+                "latitude": ",".join(str(c["lat"]) for c in WEATHER_LOCATIONS),
+                "longitude": ",".join(str(c["lon"]) for c in WEATHER_LOCATIONS),
                 "start_date": START_DATE,
                 "end_date": END_DATE,
                 "daily": "precipitation_sum,temperature_2m_max,temperature_2m_min",
                 "timezone": "America/Sao_Paulo",
             }
-            resp = requests.get(url, params=params, timeout=25)
+            resp = requests.get(url, params=params, timeout=35)
             resp.raise_for_status()
             payload = resp.json()
             if isinstance(payload, dict):
                 payload = [payload]
+            if len(payload) != len(WEATHER_LOCATIONS):
+                raise ValueError(f"Expected {len(WEATHER_LOCATIONS)} weather payloads, got {len(payload)}")
             frames = []
-            for city_info, city_payload in zip(TOP_BR_CITIES, payload):
+            for city_info, city_payload in zip(WEATHER_LOCATIONS, payload):
                 daily = city_payload["daily"]
                 df_c = pd.DataFrame(
                     {
@@ -141,13 +156,13 @@ def fetch_weather_daily(skip_api: bool = False, refresh_cache: bool = False) -> 
                         "city": city_info["city"],
                         "state": city_info["state"],
                         "macro_region": city_info["macro_region"],
-                        "precipitation_mm": pd.to_numeric(pd.Series(daily["precipitation_sum"]), errors="coerce").fillna(0.0),
-                        "temp_max_c": pd.to_numeric(pd.Series(daily["temperature_2m_max"]), errors="coerce").fillna(25.0),
-                        "temp_min_c": pd.to_numeric(pd.Series(daily["temperature_2m_min"]), errors="coerce").fillna(17.0),
+                        "precipitation_mm": pd.to_numeric(pd.Series(daily["precipitation_sum"]), errors="coerce").fillna(0.0).round(2),
+                        "temp_max_c": pd.to_numeric(pd.Series(daily["temperature_2m_max"]), errors="coerce").fillna(25.0).round(2),
+                        "temp_min_c": pd.to_numeric(pd.Series(daily["temperature_2m_min"]), errors="coerce").fillna(17.0).round(2),
                     }
                 )
                 frames.append(df_c)
-            weather_df = pd.concat(frames, ignore_index=True)
+            weather_df = _add_rolling_rain(pd.concat(frames, ignore_index=True))
             weather_df.to_parquet(out_path, index=False)
             if refresh_cache or not cache_path.exists():
                 weather_df.to_parquet(cache_path, index=False)
@@ -157,6 +172,8 @@ def fetch_weather_daily(skip_api: bool = False, refresh_cache: bool = False) -> 
 
     if cache_path.exists():
         weather_df = pd.read_parquet(cache_path)
+        if "rolling_3day_rain_mm" not in weather_df.columns:
+            weather_df = _add_rolling_rain(weather_df)
         weather_df.to_parquet(out_path, index=False)
         return weather_df, "offline_cache_parquet"
 
@@ -241,7 +258,7 @@ def fetch_holidays_br(skip_api: bool = False, refresh_cache: bool = False) -> tu
 
 def _build_offline_macro() -> pd.DataFrame:
     """Realistic 2016-2018 monthly Brazil macro indicators matching historical FRED trajectories."""
-    months = pd.period_range("2016-10", "2018-08", freq="M")
+    months = pd.period_range("2016-09", "2018-09", freq="M")
     n = len(months)
     # Historical approximate trajectories: USD/BRL ~3.20 -> 3.90 (jump May-Aug 2018),
     # CPI index (2015=100) ~110 -> 117, Consumer confidence ~98 -> 99.5 (dip May 2018)
@@ -286,7 +303,7 @@ def fetch_fred_macro(skip_api: bool = False, refresh_cache: bool = False) -> tup
             for mf in monthly_frames[1:]:
                 merged = merged.merge(mf, on="year_month", how="outer")
             merged = merged.sort_values("year_month").ffill().bfill()
-            merged = merged[(merged["year_month"] >= "2016-10") & (merged["year_month"] <= "2018-08")]
+            merged = merged[(merged["year_month"] >= "2016-09") & (merged["year_month"] <= "2018-09")]
             if len(merged) >= 20:
                 merged.to_parquet(out_path, index=False)
                 if refresh_cache or not cache_path.exists():

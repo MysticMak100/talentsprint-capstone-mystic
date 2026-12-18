@@ -1,7 +1,8 @@
-"""CausalPulse Multi-Tab Streamlit Workbench.
+"""CausalPulse Multi-Tab Streamlit Workbench (Option 2: Load Dataset & Run Analysis Live).
 
 Owner: Track 6 (App shell & integration); each analyst owns their corresponding `app/tabs/tab_m*.py`.
-Launch: `streamlit run app/main.py`
+Launch locally: `streamlit run app/main.py`
+Deploy: Hugging Face Spaces (recommended for live ML compute, 16 GB free RAM) or Streamlit Community Cloud.
 """
 
 from __future__ import annotations
@@ -17,9 +18,17 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from app.tabs import tab_m1, tab_m2, tab_m3, tab_m4, tab_m5, tab_m6
+from data.ingest import extract_uploaded_olist_files, inspect_olist_dir
 from run_poc import run_pipeline
-from src.common.config import BRIEF_PATH, DETAILS_DIR, FINDINGS_PATH
-from src.common.schema import load_findings
+from src.common.config import (
+    BRIEF_PATH,
+    DETAILS_DIR,
+    FINDINGS_PATH,
+    OLIST_REQUIRED_FILES,
+    RAW_DATA_DIR,
+    UPLOADED_DATA_DIR,
+)
+from src.common.schema import classify_finding_status, load_findings
 
 st.set_page_config(
     page_title="CausalPulse — Context-Aware Causal AI Workbench",
@@ -28,35 +37,218 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-st.title("CausalPulse: Context-Aware Causal AI & Root-Cause Workbench")
-st.caption("Olist Brazilian E-Commerce (2016-2018) + Open-Meteo Weather + Nager.Date Holidays + FRED Macro | 100% Open-Source")
 
-# Sidebar controls
+def _get_secret_api_key(provider: str) -> str | None:
+    """Safely read optional LLM API key from Streamlit secrets if deployed in the cloud."""
+    key_name = "GEMINI_API_KEY" if provider == "gemini" else ("OPENAI_API_KEY" if provider == "openai" else "")
+    if not key_name:
+        return None
+    try:
+        val = st.secrets.get(key_name, None)
+        return str(val).strip() if val else None
+    except Exception:
+        return None
+
+
+def _clear_outputs() -> None:
+    """Remove generated summary outputs so the workbench resets to the clean Ready-to-Run view."""
+    for p in (FINDINGS_PATH, BRIEF_PATH):
+        if p.exists():
+            p.unlink()
+    if DETAILS_DIR.exists():
+        for child in DETAILS_DIR.glob("*.json"):
+            child.unlink()
+
+
+def _execute_live_pipeline(
+    *,
+    force_synthetic: bool,
+    raw_dir: Path | None,
+    n_orders: int,
+    skip_api: bool,
+    llm_provider: str,
+) -> None:
+    api_key = _get_secret_api_key(llm_provider)
+    with st.status("Running CausalPulse end-to-end (M1 → M6)...", expanded=True) as status:
+        try:
+            def _on_step(msg: str) -> None:
+                st.write(msg)
+
+            run_pipeline(
+                force_synthetic=force_synthetic,
+                skip_api=skip_api,
+                n_synthetic_orders=n_orders,
+                llm_provider=llm_provider,
+                api_key_override=api_key,
+                raw_dir=raw_dir,
+                progress_callback=_on_step,
+            )
+            status.update(label="Analysis complete! Refreshing all 6 tabs...", state="complete", expanded=False)
+            st.rerun()
+        except Exception as exc:
+            status.update(label="Pipeline failed — see error details below.", state="error", expanded=True)
+            st.error(f"Execution error: {exc}")
+
+
+st.title("CausalPulse: Context-Aware Causal AI & Root-Cause Workbench")
+st.caption(
+    "Olist Brazilian E-Commerce (2016–2018) + Open-Meteo 27-State Weather & 3-Day Rain + "
+    "Nager.Date Holidays + FRED Macro | 100% Open-Source"
+)
+
+raw_present, raw_missing = inspect_olist_dir(RAW_DATA_DIR)
+raw_ready = len(raw_missing) == 0
+
+# Sidebar: 3-step live dataset loader & pipeline runner
 with st.sidebar:
-    st.header("Pipeline Controls")
-    skip_api = st.checkbox("Use offline external cache (--skip-api)", value=True)
-    force_synth = st.checkbox("Force synthetic Olist generator", value=False)
-    if st.button("Re-run Full PoC Pipeline", type="primary"):
-        with st.spinner("Running DuckDB ELT + M1-M6 engines..."):
-            run_pipeline(force_synthetic=force_synth, skip_api=skip_api)
-        st.success("Pipeline finished! Refreshing charts...")
-        st.rerun()
+    st.header("1. Load Dataset")
+    mode_options = [
+        "Preloaded Real Olist (data/raw/)",
+        "Upload Olist ZIP or 9 CSVs",
+        "Built-in Synthetic Olist (Demo)",
+    ]
+    default_mode_idx = 0 if raw_ready else 1
+    data_mode = st.radio("Choose input source", mode_options, index=default_mode_idx)
+
+    selected_raw_dir: Path | None = None
+    force_synth = False
+    n_synth_orders = 5000
+    can_run = True
+
+    if data_mode == mode_options[0]:
+        selected_raw_dir = RAW_DATA_DIR
+        if raw_ready:
+            st.success(f"All {len(OLIST_REQUIRED_FILES)}/9 real Olist CSVs detected in `data/raw/`.")
+        else:
+            can_run = False
+            st.warning(
+                f"Found {len(raw_present)}/9 CSVs in `data/raw/`. Switch to **Upload Olist ZIP or 9 CSVs** "
+                "or **Built-in Synthetic Olist (Demo)**."
+            )
+            with st.expander("View missing CSV files"):
+                for fname in raw_missing:
+                    st.markdown(f"- Missing: `{fname}`")
+
+    elif data_mode == mode_options[1]:
+        selected_raw_dir = UPLOADED_DATA_DIR
+        st.caption("Upload the single Kaggle `archive.zip` (~45 MB) **or** select all 9 Olist CSV files (up to 250 MB).")
+        uploaded_files = st.file_uploader(
+            "Drop Olist ZIP or CSV files",
+            type=["zip", "csv"],
+            accept_multiple_files=True,
+            key="olist_uploader",
+        )
+        if uploaded_files:
+            upload_sig = tuple(sorted((f.name, f.size) for f in uploaded_files))
+            if st.session_state.get("_last_upload_sig") != upload_sig:
+                with st.spinner("Validating & extracting uploaded Olist files..."):
+                    payload = [(f.name, f.getvalue()) for f in uploaded_files]
+                    report = extract_uploaded_olist_files(payload, UPLOADED_DATA_DIR)
+                st.session_state["_last_upload_sig"] = upload_sig
+                if report["saved"]:
+                    st.toast(f"Saved {len(report['saved'])} Olist CSV file(s).", icon="✅")
+                if report["ignored"]:
+                    st.caption(f"Ignored non-Olist file(s): {', '.join(report['ignored'][:4])}")
+
+        up_present, up_missing = inspect_olist_dir(UPLOADED_DATA_DIR)
+        if len(up_missing) == 0:
+            st.success(f"Ready: {len(up_present)}/9 Olist CSVs staged for live analysis!")
+        else:
+            can_run = False
+            st.info(f"Staged **{len(up_present)}/9** required CSVs.")
+            with st.expander("Required 9-file checklist", expanded=(len(up_present) > 0)):
+                for fname in OLIST_REQUIRED_FILES:
+                    icon = "✅" if fname in up_present else "⬜"
+                    st.markdown(f"{icon} `{fname}`")
+
+    else:
+        force_synth = True
+        n_synth_orders = st.slider(
+            "Synthetic order count",
+            min_value=2000,
+            max_value=12000,
+            value=5000,
+            step=1000,
+            help="Generates all 9 Olist-shaped CSVs with known rain/holiday/strike confounding.",
+        )
+        st.caption("Zero upload needed — great for instant live testing (~10–15s).")
 
     st.divider()
+    st.header("2. External Context & Brief")
+    skip_api = st.checkbox(
+        "Use cached weather / holidays / FRED",
+        value=True,
+        help="Uses the committed 27-state live Parquet cache (fast & offline-safe). Uncheck to query APIs live.",
+    )
+    llm_provider = st.selectbox("Executive Brief Mode", ["offline", "gemini", "openai"], index=0)
+
+    st.divider()
+    st.header("3. Run Analysis")
+    run_clicked = st.button(
+        "▶ Run Full Analysis (M1 → M6)",
+        type="primary",
+        width="stretch",
+        disabled=not can_run,
+    )
+    if FINDINGS_PATH.exists():
+        if st.button("Clear Output Results", width="stretch"):
+            _clear_outputs()
+            st.rerun()
+
     meta_path = DETAILS_DIR / "ingestion_metadata.json"
     if meta_path.exists():
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        st.divider()
         st.subheader("Data Provenance")
         st.markdown(f"**Anchor:** `{meta.get('anchor_mode', 'unknown')}`")
+        if meta.get("elapsed_seconds") is not None:
+            st.markdown(f"**Runtime:** `{meta['elapsed_seconds']}s`")
         for k, v in meta.get("external_sources", {}).items():
             st.markdown(f"- **{k}:** `{v}`")
-        st.subheader("DuckDB Mart Rows")
-        for k, v in meta.get("mart_row_counts", {}).items():
-            st.markdown(f"- `{k}`: **{v:,}**")
+        dq = meta.get("data_quality", {})
+        if dq:
+            with st.expander("Data Quality Audit"):
+                st.markdown(f"- Raw orders: **{dq.get('raw_orders_rows', 0):,}**")
+                st.markdown(f"- Delivered w/ review: **{dq.get('delivered_reviewed_orders', 0):,}**")
+                st.markdown(f"- Duplicate reviews deduped: **{dq.get('duplicate_reviews_deduped', 0):,}**")
+                st.markdown(f"- Unique zip prefixes: **{dq.get('unique_zip_prefixes', 0):,}**")
+                st.markdown(f"- Weather states covered: **{dq.get('weather_states_covered', 0)}**")
+                st.markdown(f"- Date span: `{dq.get('date_min', '')}` → `{dq.get('date_max', '')}`")
+        with st.expander("DuckDB Mart Row Counts"):
+            for k, v in meta.get("mart_row_counts", {}).items():
+                st.markdown(f"- `{k}`: **{v:,}**")
 
-# Auto-run PoC if outputs do not exist yet
+if run_clicked:
+    _execute_live_pipeline(
+        force_synthetic=force_synth,
+        raw_dir=selected_raw_dir,
+        n_orders=n_synth_orders,
+        skip_api=skip_api,
+        llm_provider=llm_provider,
+    )
+
+# Clean Option 2 landing view when no outputs have been computed yet
 if not FINDINGS_PATH.exists():
-    st.info("No `outputs/findings.json` found yet. Click **Re-run Full PoC Pipeline** in the sidebar or run `python run_poc.py`.")
+    st.info(
+        "### Ready to Analyze — Load Your Dataset in the Sidebar\n"
+        "1. **Choose a dataset** in the left sidebar: upload the Kaggle Olist `archive.zip` (or 9 CSVs), "
+        "use preloaded CSVs in `data/raw/`, or pick the **Built-in Synthetic Olist (Demo)**.\n"
+        "2. Click **▶ Run Full Analysis (M1 → M6)** to build the DuckDB warehouse and run all 6 modules live.\n"
+        "3. Explore interactive charts, the Track 4 DAG, live ROI sliders, and the grounded executive brief."
+    )
+    cols = st.columns(3)
+    cards = [
+        ("Track 1 · Data & Mix-Shift (M1)", "9-table DuckDB ETL, 27-state weather + 3-day rolling rain, Haversine distance, seller vs. carrier delay, and exact Kitagawa mix-shift."),
+        ("Track 2 · Time-Series (M2)", "ruptures PELT regime breaks, STL anomaly detection, out-of-time Ridge forecasting, and exploratory weather/macro driver analysis."),
+        ("Track 3 · Stats Guardrails (M3)", "Multi-MDE power checks (+3/+5/+10pp), BH-FDR vs. BY vs. Bonferroni, analytical Bayesian lift, and synthetic ground-truth MAE proof."),
+        ("Track 4 · Causal Inference (M4)", "Domain causal DAG, 1:1 PSM + overlap checks, May 2018 strike DiD, ETA = 0 RDD + Day +2 cliff, and DoWhy placebo refuters."),
+        ("Track 5 · Causal ML & ROI (M5)", "Out-of-sample EconML CausalForestDML, IPW balance & overlap, gain curve, and live 5-policy interactive ROI sliders."),
+        ("Track 6 · Copilot & Audit (M6)", "Strict 11-key JSON schema audit, Approved / Needs Review badges, citation verifier, and offline/Gemini/OpenAI executive brief."),
+    ]
+    for i, (title, body) in enumerate(cards):
+        with cols[i % 3]:
+            st.markdown(f"**{title}**")
+            st.caption(body)
     st.stop()
 
 findings = load_findings(FINDINGS_PATH)
@@ -67,6 +259,19 @@ def _load_detail(name: str) -> dict:
     p = DETAILS_DIR / name
     return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
 
+
+# Top run-summary ribbon
+meta_summary = json.loads((DETAILS_DIR / "ingestion_metadata.json").read_text(encoding="utf-8")) if (DETAILS_DIR / "ingestion_metadata.json").exists() else {}
+statuses = [classify_finding_status(f) for f in findings]
+n_approved = sum(1 for s in statuses if s == "Approved")
+n_review = sum(1 for s in statuses if s == "Needs Review")
+n_diag = sum(1 for s in statuses if s == "Diagnostic / Benchmark")
+s1, s2, s3, s4 = st.columns(4)
+anchor_label = "Real Kaggle Olist" if meta_summary.get("anchor_mode") == "real_kaggle_olist" else "Synthetic Olist Demo"
+s1.metric("Active Dataset", anchor_label)
+s2.metric("Orders in Mart", f"{meta_summary.get('mart_row_counts', {}).get('mart_orders_enriched', 0):,}")
+s3.metric("Weather States", f"{meta_summary.get('data_quality', {}).get('weather_states_covered', 0)} / 27")
+s4.metric("Guardrail Badges", f"{n_approved} Approved", f"{n_review} Review · {n_diag} Diagnostic", delta_color="off")
 
 t1, t2, t3, t4, t5, t6 = st.tabs(
     [
@@ -97,6 +302,7 @@ with t4:
         _load_detail("m4_details.json"),
         findings_by_mod.get("m4_causal_psm_dowhy"),
         findings_by_mod.get("m4_causal_rdd_did"),
+        findings_by_mod.get("m4_causal_did_strike"),
     )
 
 with t5:

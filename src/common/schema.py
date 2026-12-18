@@ -8,6 +8,7 @@ charts, badges, and citation-grounded briefs without tight code coupling.
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -51,12 +52,55 @@ class FindingRecord(BaseModel):
     refutation_checks: RefutationChecks = Field(default_factory=RefutationChecks)
     business_takeaway: str = Field(..., min_length=10)
 
+    @field_validator("naive_estimate", "causal_estimate")
+    @classmethod
+    def check_finite_estimate(cls, v: Optional[float]) -> Optional[float]:
+        if v is not None and not math.isfinite(v):
+            raise ValueError(f"Estimate must be finite, got {v}.")
+        return v
+
     @field_validator("ci_95")
     @classmethod
     def check_ci_order(cls, v: Optional[Tuple[float, float]]) -> Optional[Tuple[float, float]]:
-        if v is not None and v[0] > v[1]:
-            raise ValueError(f"ci_95 lower bound ({v[0]}) cannot exceed upper bound ({v[1]}).")
+        if v is not None:
+            if not (math.isfinite(v[0]) and math.isfinite(v[1])):
+                raise ValueError(f"ci_95 bounds must be finite, got {v}.")
+            if v[0] > v[1]:
+                raise ValueError(f"ci_95 lower bound ({v[0]}) cannot exceed upper bound ({v[1]}).")
         return v
+
+
+def classify_finding_status(rec: FindingRecord) -> str:
+    """Return Track 6 approval badge: 'Approved', 'Needs Review', or 'Diagnostic / Benchmark'."""
+    g = rec.statistical_guardrail
+    r = rec.refutation_checks
+    has_ref = any(
+        x is not None
+        for x in (r.placebo_treatment_passed, r.random_common_cause_passed, r.covariate_balance_max_smd)
+    )
+    has_stats = any(x is not None for x in (g.p_value, g.fdr_adjusted_q, g.bayesian_prob_positive))
+
+    if not has_ref and not has_stats:
+        return "Diagnostic / Benchmark"
+
+    if has_ref:
+        ref_ok = (r.placebo_treatment_passed is not False) and (r.random_common_cause_passed is not False)
+        smd_ok = r.covariate_balance_max_smd is None or r.covariate_balance_max_smd <= 0.10
+        sig_ok = (
+            (g.fdr_adjusted_q < 0.05)
+            if g.fdr_adjusted_q is not None
+            else (g.p_value < 0.05 if g.p_value is not None else True)
+        )
+        return "Approved" if (ref_ok and smd_ok and sig_ok) else "Needs Review"
+
+    # Statistical-only / uplift findings (M3 FDR, M5 CATE)
+    if g.fdr_adjusted_q is not None and g.fdr_adjusted_q >= 0.05:
+        return "Needs Review"
+    if g.p_value is not None and g.p_value >= 0.05:
+        return "Needs Review"
+    if g.bayesian_prob_positive is not None and g.bayesian_prob_positive < 0.90:
+        return "Needs Review"
+    return "Approved"
 
 
 def validate_findings(records: List[dict | FindingRecord]) -> List[FindingRecord]:

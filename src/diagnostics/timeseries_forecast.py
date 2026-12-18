@@ -31,9 +31,10 @@ from sklearn.linear_model import Ridge
 from sklearn.metrics import mean_squared_error
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
+import statsmodels.api as sm
 from statsmodels.tsa.seasonal import STL
 
-from src.common.config import DEFAULT_DB_PATH, DETAILS_DIR
+from src.common.config import DEFAULT_DB_PATH, DETAILS_DIR, MIN_DAILY_ORDERS_FOR_TS
 from src.common.schema import FindingRecord, RefutationChecks, StatisticalGuardrail
 
 
@@ -46,6 +47,15 @@ def run_m2(db_path: Path = DEFAULT_DB_PATH) -> List[FindingRecord]:
         con.close()
 
     df["order_date"] = pd.to_datetime(df["order_date"])
+
+    # Trim ultra-sparse warm-up/tail days (e.g., 1-order Sep 2016 in real Olist) when dense history exists
+    dense_days = df[df["orders_count"] >= MIN_DAILY_ORDERS_FOR_TS]
+    trimmed_sparse_days = 0
+    if len(dense_days) >= 180:
+        d_start, d_end = dense_days["order_date"].min(), dense_days["order_date"].max()
+        trimmed_sparse_days = int(((df["order_date"] < d_start) | (df["order_date"] > d_end)).sum())
+        df = df[(df["order_date"] >= d_start) & (df["order_date"] <= d_end)].copy()
+
     full_idx = pd.date_range(df["order_date"].min(), df["order_date"].max(), freq="D")
     df = df.set_index("order_date").reindex(full_idx)
     df.index.name = "order_date"
@@ -53,15 +63,27 @@ def run_m2(db_path: Path = DEFAULT_DB_PATH) -> List[FindingRecord]:
     # Clean calendar continuity handling
     for col in ("orders_count", "gmv_brl"):
         df[col] = df[col].fillna(0.0)
-    for col in ("one_star_rate", "late_delivery_rate", "avg_review_score", "avg_precip_mm", "avg_temp_max_c", "rain_shock_share"):
-        df[col] = df[col].interpolate(method="linear").bfill().ffill()
+    for col in (
+        "one_star_rate",
+        "late_delivery_rate",
+        "avg_review_score",
+        "avg_precip_mm",
+        "avg_seller_precip_mm",
+        "avg_rolling_3day_rain_mm",
+        "avg_temp_max_c",
+        "rain_shock_share",
+    ):
+        if col in df.columns:
+            df[col] = df[col].interpolate(method="linear").bfill().ffill()
+        else:
+            df[col] = 0.0
     for col in ("any_rain_shock", "is_national_holiday", "is_black_friday_window", "is_strike_window"):
         df[col] = df[col].fillna(0).astype(int)
     for col in ("usd_brl_rate", "br_cpi_index", "br_consumer_confidence"):
-        df[col] = df[col].ffill().bfill()
+        df[col] = df[col].ffill().bfill().fillna(0.0)
     df = df.reset_index()
 
-    # 1. ruptures PELT Change-Point Detection on 7-day rolling late delivery rate
+    # 1. ruptures PELT Change-Point Detection on 7-day rolling late delivery & 1-star rates
     smooth_late = df["late_delivery_rate"].rolling(7, min_periods=1, center=True).mean().to_numpy()
     signal_2d = np.column_stack(
         [
@@ -111,9 +133,11 @@ def run_m2(db_path: Path = DEFAULT_DB_PATH) -> List[FindingRecord]:
     train_df, test_df = fc.iloc[:split_idx], fc.iloc[split_idx:].copy()
 
     base_cols = ["lag_1", "lag_7", "roll_7", "dow"]
-    # Daily external signals observed across both train & holdout windows
+    # Daily external signals observed across both train & holdout windows (incl. Track 1 rolling 3-day rain)
     ext_cols = base_cols + [
         "avg_precip_mm",
+        "avg_seller_precip_mm",
+        "avg_rolling_3day_rain_mm",
         "rain_shock_share",
         "is_national_holiday",
         "is_black_friday_window",
@@ -131,6 +155,28 @@ def run_m2(db_path: Path = DEFAULT_DB_PATH) -> List[FindingRecord]:
     rmse_ext = float(np.sqrt(mean_squared_error(test_df["late_delivery_rate"], test_df["pred_external"])))
     rmse_gain_pct = ((rmse_base - rmse_ext) / max(rmse_base, 1e-6)) * 100.0
 
+    # Exploratory in-sample OLS driver summary (Track 2 diagnostic — distinct from holdout forecast!)
+    ols_candidates = [
+        "avg_precip_mm",
+        "avg_seller_precip_mm",
+        "avg_rolling_3day_rain_mm",
+        "is_national_holiday",
+        "is_black_friday_window",
+        "is_strike_window",
+        "usd_brl_rate",
+        "br_cpi_index",
+    ]
+    active_ols = [c for c in ols_candidates if df[c].nunique() > 1]
+    driver_summary: Dict[str, object] = {"r_squared": 0.0, "active_regressors": active_ols, "coefficients": {}}
+    if active_ols:
+        X_ols = sm.add_constant(df[active_ols].astype(float), has_constant="add")
+        ols_fit = sm.OLS(df["late_delivery_rate"].astype(float), X_ols).fit()
+        driver_summary = {
+            "r_squared": round(float(ols_fit.rsquared), 4),
+            "active_regressors": active_ols,
+            "coefficients": {c: round(float(ols_fit.params[c]), 5) for c in active_ols},
+        }
+
     # Save details for Streamlit Tab 2
     DETAILS_DIR.mkdir(parents=True, exist_ok=True)
     ts_records = df[
@@ -144,6 +190,8 @@ def run_m2(db_path: Path = DEFAULT_DB_PATH) -> List[FindingRecord]:
             "resid_zscore",
             "is_anomaly",
             "avg_precip_mm",
+            "avg_seller_precip_mm",
+            "avg_rolling_3day_rain_mm",
             "any_rain_shock",
             "is_national_holiday",
             "is_black_friday_window",
@@ -160,6 +208,7 @@ def run_m2(db_path: Path = DEFAULT_DB_PATH) -> List[FindingRecord]:
     fc_records["order_date"] = fc_records["order_date"].dt.strftime("%Y-%m-%d")
 
     details_payload: Dict[str, object] = {
+        "trimmed_sparse_days": trimmed_sparse_days,
         "changepoint_dates": changepoint_dates,
         "n_anomalies": n_anomalies,
         "anomalies_overlapping_external_shocks": anomalies_with_ext,
@@ -167,22 +216,25 @@ def run_m2(db_path: Path = DEFAULT_DB_PATH) -> List[FindingRecord]:
         "rmse_baseline": round(rmse_base, 4),
         "rmse_external": round(rmse_ext, 4),
         "rmse_improvement_pct": round(rmse_gain_pct, 1),
+        "exploratory_driver_ols": driver_summary,
         "daily_series": ts_records.round(4).to_dict(orient="records"),
         "forecast_holdout": fc_records.round(4).to_dict(orient="records"),
     }
     (DETAILS_DIR / "m2_details.json").write_text(json.dumps(details_payload, indent=2), encoding="utf-8")
 
-    cp_preview = ", ".join(changepoint_dates[:4]) if changepoint_dates else "none"
+    cp_preview = ", ".join(changepoint_dates[:5]) if changepoint_dates else "none"
     finding = FindingRecord(
         module="m2_timeseries_forecast",
         business_question=(
             "When did structural breaks and anomalies occur in delivery delays and 1-star reviews, "
-            "and how much does adding weather, holiday, and FRED macro regressors improve forecast accuracy?"
+            "and how much does adding weather, rolling rain, holiday, and FRED macro regressors improve forecast accuracy?"
         ),
         method="ruptures PELT Change-Points + STL Residual Anomalies + External-Regressor Ridge Forecast",
         segment="National Daily KPI Timeline (2016-2018)",
         external_context_controlled=[
             "avg_precip_mm",
+            "avg_seller_precip_mm",
+            "avg_rolling_3day_rain_mm",
             "any_rain_shock",
             "is_national_holiday",
             "is_black_friday_window",
@@ -199,8 +251,9 @@ def run_m2(db_path: Path = DEFAULT_DB_PATH) -> List[FindingRecord]:
         business_takeaway=(
             f"PELT detected {len(changepoint_dates)} structural regime shifts ({cp_preview}) and STL flagged "
             f"{n_anomalies} daily anomalies ({ext_explained_pct:.0f}% coinciding with rain shocks, holidays, or the "
-            f"May 2018 strike). Adding external weather/holiday/FRED regressors shifted holdout late-rate RMSE from "
-            f"{rmse_base:.4f} to {rmse_ext:.4f} ({rmse_gain_pct:+.1f}% error change)."
+            f"May 2018 strike). Adding external buyer/seller weather & 3-day rolling rain regressors shifted holdout "
+            f"late-rate RMSE from {rmse_base:.4f} to {rmse_ext:.4f} ({rmse_gain_pct:+.1f}% error change; "
+            f"exploratory external+macro OLS R^2 = {driver_summary['r_squared']:.1%})."
         ),
     )
     return [finding]

@@ -1,12 +1,25 @@
-# CausalPulse Capstone — Context-Aware Causal AI & Root-Cause Analytics (PoC)
+# CausalPulse Capstone — Context-Aware Causal AI & Root-Cause Analytics
 
-A **100% open-source, portable** Proof of Concept repository designed for a **6-analyst data team**. CausalPulse joins internal Brazilian e-commerce logs (**Olist 2016–2018**) with live, keyless external context (**Open-Meteo Weather**, **Nager.Date Public Holidays**, and **FRED Macroeconomic CSVs**) inside **DuckDB**, separates real root causes from external confounding and statistical noise, estimates segment-level **CATE & targeting ROI**, and narrates only schema-validated evidence via a **citation-grounded Executive Brief Copilot**.
+A **100% open-source, portable** interactive analytics workbench integrating all **6 analytical tracks**. CausalPulse joins **Olist Brazilian E-Commerce** logs (2016–2018) with live, keyless external context (**Open-Meteo 27-state Weather & 3-Day Rolling Rain**, **Nager.Date Public Holidays**, and **FRED Macroeconomic CSVs**) inside **DuckDB**, separates true root causes from external confounding and statistical noise, estimates out-of-sample segment **CATE & live interactive targeting ROI**, and narrates only schema-validated evidence via a **citation-grounded Executive Brief Copilot**.
 
 ---
 
-## Quick Start (Zero-Config Out of the Box)
+## What's Inside (All 6 Integrated Tracks)
 
-> Requires **Python 3.11 or 3.12** (tested cleanly on Python 3.12 with `dowhy`, `econml`, `scikit-learn`, `ruptures`, `duckdb`, and `streamlit`).
+| Track | Module & UI Tab | Key Capabilities |
+| :--- | :--- | :--- |
+| **Track 1** | `data/fetch_external.py`, `data/ingest.py`, `sql/`, `src/diagnostics/kpi_decomposition.py`, `app/tabs/tab_m1.py` | 1-call batched Open-Meteo weather across **all 27 Brazilian state capitals + Campinas** (buyer & seller rain + **3-day rolling rain**), compact DuckDB geolocation aggregation, Haversine `distance_km`, **seller dispatch delay vs. carrier transit delay**, box volume, Boleto share, data-quality audit, and exact Kitagawa mix-shift (Region / State / Category + Strike / Correios / Black Friday window presets). |
+| **Track 2** | `src/diagnostics/timeseries_forecast.py`, `app/tabs/tab_m2.py` | Sparse warm-up trimming, `ruptures` PELT structural change-points, STL seasonal anomaly detection, out-of-time holdout Ridge forecasting (with buyer/seller & 3-day rolling rain), plus exploratory OLS external + FRED macro driver summary. |
+| **Track 3** | `data/generate_sample.py`, `src/stats_guardrails/guardrails.py`, `app/tabs/tab_m3.py` | Fixed-MDE power checks with **multi-MDE sensitivity (`+3pp` / `+5pp` / `+10pp`)**, BH-FDR vs. BY-FDR vs. Bonferroni across disjoint Region × Category slices, analytical Beta-Binomial Bayesian lift (`scipy`/`numpy`, no PyMC), known-ground-truth synthetic MAE proof, and cross-module BH-FDR backfill for M4. |
+| **Track 4** | `docs/04_causal_dag.md`, `docs/assets/causal_dag_track4.png`, `src/causal_inference/causal_engine.py`, `app/tabs/tab_m4.py` | Approved visual **Domain Causal DAG** + column classification matrix, deterministic 1:1 PSM (incl. `distance_km` & `rolling_3day_rain_mm`) with overlap checks & pre/post SMD Love plot, May 2018 strike DiD (`m4_causal_did_strike`), ETA = 0 RDD (`±5/±7/±10d` bandwidth sensitivity + **Day +2 cliff** readout), and DoWhy Placebo + Random Common Cause refuters. |
+| **Track 5** | `src/causal_ml/uplift_engine.py`, `app/tabs/tab_m5.py` | Honest out-of-sample `EconML` `CausalForestDML` on Olist, propensity overlap & stabilized IPW balance diagnostics, cumulative value gain curve, 5-policy comparison (incl. **Weather / Holiday Risk**), and **live interactive ROI sliders** (cost, efficiency, LTV multiplier, Top-K coverage). |
+| **Track 6** | `src/common/schema.py`, `src/copilot/brief_generator.py`, `run_poc.py`, `app/main.py`, `app/tabs/tab_m6.py` | Strict 11-key Pydantic schema with finite-float checks, **`Approved` / `Needs Review` / `Diagnostic`** gate badges, citation grounding verifier, **Option 2 live Streamlit uploader & runner** (upload Olist ZIP or 9 CSVs, or run built-in synthetic demo via button click), and offline / Gemini / OpenAI Executive Brief export. |
+
+---
+
+## Quick Start (Local)
+
+> Requires **Python 3.12** (tested conflict-free with `dowhy==0.12`, `econml==0.17.1`, `scikit-learn`, `ruptures`, `duckdb`, and `streamlit`).
 
 ```bash
 # 1. Clone and enter the repository
@@ -14,103 +27,44 @@ git clone https://github.com/MysticMak100/talentsprint-capstone-mystic.git
 cd talentsprint-capstone-mystic
 
 # 2. Create a clean virtual environment & install verified pinned dependencies
-python3 -m venv .venv
+python3.12 -m venv .venv
 source .venv/bin/activate          # Windows PowerShell: .venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 
-# 3. Run the entire end-to-end PoC pipeline (auto-generates synthetic Olist data if real CSVs aren't present)
-python run_poc.py                  # Add `--skip-api` to run 100% offline from cached Parquets
-
-# 4. Launch the 6-tab interactive Streamlit workbench
+# 3. Launch the interactive workbench (upload Olist ZIP/CSVs or run demo right in the sidebar!)
 streamlit run app/main.py
+```
 
-# 5. Run the automated verification suite
+Or run the entire pipeline from the terminal:
+```bash
+# Auto-uses real Olist CSVs if placed in data/raw/, else runs synthetic fallback
+python run_poc.py                  # Add `--skip-api` to use the committed 27-state Parquet cache
+python run_poc.py --synthetic      # Force synthetic Olist generator
+
+# Run the automated verification suite (16 tests)
 pytest -v
 ```
 
-### Swapping In Real Kaggle Olist CSVs (Drop-In Support)
-1. Download the [Brazilian E-Commerce Public Dataset by Olist](https://www.kaggle.com/datasets/olistbr/brazilian-ecommerce) (9 CSVs, ~45 MB zipped).
-2. Unzip all 9 CSVs directly into `data/raw/` (this folder is `.gitignore`d so raw data never bloats Git).
-3. Re-run `python run_poc.py` — `data/ingest.py` automatically detects the real Kaggle CSVs and rebuilds `data/causalpulse.duckdb` with the exact same SQL mart views!
-
-*(To force synthetic mode even when real CSVs are in `data/raw/`, pass `python run_poc.py --synthetic`.)*
-
-### Optional Live LLM Copilot Mode (M6)
-By default, **M6** runs in `offline` mode (a deterministic grounded template citing exact verified metrics from `outputs/findings.json` — zero API keys needed). To enable live Gemini or OpenAI narration:
-```bash
-cp .env.example .env
-# Edit .env: set LLM_PROVIDER=gemini (or openai) and paste your API key
-python run_poc.py
-```
+### Using the Real Kaggle Olist Dataset
+1. Download the [Brazilian E-Commerce Public Dataset by Olist](https://www.kaggle.com/datasets/olistbr/brazilian-ecommerce) (9 CSVs, ~45 MB zipped / ~121 MB unzipped).
+2. Either **upload `archive.zip` (or the 9 CSVs) directly in the Streamlit sidebar** and click **▶ Run Full Analysis (M1 → M6)**, **or** unzip the 9 CSVs into `data/raw/` and run `python run_poc.py`.
+3. Never commit `.csv`, `.zip`, `.duckdb`, or `.env` files to Git (`.gitignore` excludes them automatically).
 
 ---
 
-## Architecture & Repository Layout
-
-All six modules stay cleanly decoupled through **DuckDB SQL marts** upstream (`sql/`) and one **strict 11-key JSON contract** downstream (`outputs/findings.json`, validated via Pydantic in `src/common/schema.py`):
-
-```text
-causalpulse-capstone/
-├── data/
-│   ├── generate_sample.py          # Zero-config synthetic Olist generator (rain + holiday + May 2018 strike)
-│   ├── fetch_external.py           # Keyless Open-Meteo, Nager.Date & FRED Parquet fetcher + offline cache
-│   ├── ingest.py                   # Loads real data/raw/ Olist CSVs OR synthetic fallback -> DuckDB + SQL marts
-│   └── external_cache/             # Small committed Parquet fallbacks for guaranteed offline runs
-├── sql/
-│   ├── 01_mart_orders_enriched.sql # Deduplicated Olist orders + items + reviews + geo + daily weather/holidays
-│   ├── 02_mart_daily_kpis.sql      # Daily KPI time series + external weather/holiday/strike + monthly FRED macro
-│   ├── 03_mart_causal_panel.sql    # Clean order-level causal panel (DAG-safe: NO mediators/colliders/monthly macro)
-│   └── 04_mart_uplift_features.sql # Clean pre-treatment numeric matrix for EconML CausalForestDML
-├── src/
-│   ├── common/schema.py            # Shared 11-key Pydantic contract for outputs/findings.json
-│   ├── diagnostics/
-│   │   ├── kpi_decomposition.py    # M1: KPI tree + exact Kitagawa mix-shift contribution analysis
-│   │   └── timeseries_forecast.py  # M2: ruptures PELT change-points + STL anomalies + external-signal forecast
-│   ├── stats_guardrails/
-│   │   └── guardrails.py           # M3: Fixed-MDE power, BH-FDR (25+ slices), scipy/numpy Bayesian lift, MAE proof
-│   ├── causal_inference/
-│   │   └── causal_engine.py        # M4: Domain DAG, Naive vs PSM/DiD, ETA=0 RDD, DoWhy placebo & RCC refuters
-│   ├── causal_ml/
-│   │   └── uplift_engine.py        # M5: EconML CausalForestDML segment CATE + held-out targeting ROI table
-│   └── copilot/
-│       └── brief_generator.py      # M6: Provider-agnostic .env LLM adapter + deterministic offline grounded brief
-├── app/
-│   ├── main.py                     # 6-tab Streamlit workbench shell
-│   └── tabs/tab_m1.py ... tab_m6.py# One isolated tab file per track (zero merge conflicts!)
-├── docs/                           # Per-track Phase 1 prep & architecture specs
-├── memos/                          # Final 1-page analytical memos + 10-slide executive deck
-├── outputs/                        # Generated findings.json, executive_brief.md & chart details
-├── tests/test_pipeline.py          # End-to-end pytest verification suite
-├── run_poc.py                      # Single-command PoC orchestrator
-└── requirements.txt                # Verified, pinned, conflict-free dependencies
-```
-
----
-
-## 6-Track Ownership & GitHub Branching Workflow
-
-Each analyst owns **one independent branch**, **one Python module**, **one Streamlit tab file**, and **one Phase 1 prep doc** — no direct edits to `main` (use peer-reviewed Pull Requests):
-
-| Track | Git Branch | Primary Files Owned | PoC Pillar Delivered |
-| :--- | :--- | :--- | :--- |
-| **Track 1** | `track-1-data` | `data/fetch_external.py`, `data/ingest.py`, `sql/`, `src/diagnostics/kpi_decomposition.py`, `app/tabs/tab_m1.py` | Cached APIs, DuckDB marts, KPI tree & Kitagawa mix-shift |
-| **Track 2** | `track-2-timeseries` | `src/diagnostics/timeseries_forecast.py`, `app/tabs/tab_m2.py` | `ruptures` PELT breaks, STL anomalies & external forecast |
-| **Track 3** | `track-3-stats` | `data/generate_sample.py`, `src/stats_guardrails/guardrails.py`, `app/tabs/tab_m3.py` | Power check, BH/BY FDR, analytical Bayesian lift & synthetic MAE proof |
-| **Track 4** | `track-4-causal` | `src/causal_inference/causal_engine.py`, `app/tabs/tab_m4.py` | Domain DAG, Naive vs PSM/DiD, ETA=0 RDD & DoWhy refuters |
-| **Track 5** | `track-5-uplift` | `src/causal_ml/uplift_engine.py`, `app/tabs/tab_m5.py` | `EconML` `CausalForestDML` CATE & targeting ROI comparison |
-| **Track 6** | `track-6-app` | `src/common/schema.py`, `src/copilot/brief_generator.py`, `run_poc.py`, `app/main.py`, `app/tabs/tab_m6.py` | JSON schema, grounded LLM adapter, pipeline & Streamlit shell |
+## Hosting Live Online
+See **[DEPLOY.md](DEPLOY.md)** for step-by-step instructions to get a free, shareable `https://...` link using:
+- **Hugging Face Spaces (Recommended for live 95k-order uploads — free 16 GB RAM)**
+- **Streamlit Community Cloud (`share.streamlit.io` — free 2-minute GitHub deploy)**
 
 ---
 
 ## Team Knowledge Transfer (KT) Session Guide (90 Minutes)
-
-Once all 6 PoC components are merged and `python run_poc.py && pytest -v` passes on `main`, hold a structured **90-minute peer KT session** before expanding into Weeks 2–4:
-
-1. **00–10 min — Shared Spine Walkthrough:** Review `data/causalpulse.duckdb`, the 4 SQL marts, the Olist confounding story (rain + holidays + May 2018 strike), and the 11-key `outputs/findings.json` contract.
+1. **00–10 min — Shared Spine Walkthrough:** Review `data/causalpulse.duckdb`, the 4 SQL marts, the 11-key `outputs/findings.json` contract, and the live upload-and-run UI.
 2. **10–70 min — Six 10-Minute Module Walkthroughs (Same Format for Every Track):**
-   - *2 min:* Business question & why naive analytics misleads here.
-   - *4 min:* Live code walkthrough (DuckDB mart input -> core algorithm -> JSON finding).
-   - *2 min:* Statistical/causal assumptions & failure modes (power/FDR, DAG colliders, honest splitting, citation grounding).
-   - *2 min:* Walk through the inline `TODO(full-solution)` checklist inside your module docstring for Weeks 2–4.
-3. **70–85 min — End-to-End Demo & Cross-Module Q&A:** Run `run_poc.py` -> walk all 6 Streamlit tabs -> inspect how M1–M5 feed M6's grounded brief.
-4. **85–90 min — Shadow Pairing:** Assign each track a peer shadow reviewer for the Week 3 Red-Team Audit (checking for target leakage, collider conditioning, p-hacking, and numeric grounding).
+   - *2 min:* Business question & why naive analytics misleads.
+   - *4 min:* Live code walkthrough (DuckDB mart → core algorithm → JSON finding → Streamlit tab).
+   - *2 min:* Assumptions & guardrails (power/FDR, DAG colliders, overlap/IPW, citation grounding).
+   - *2 min:* Next-iteration stretch goals.
+3. **70–85 min — End-to-End Live Demo:** Upload the Olist ZIP in the sidebar → click **Run Full Analysis (M1 → M6)** → walk all 6 tabs & adjust ROI sliders.
+4. **85–90 min — Peer Review & Shared Repo Sync:** Confirm branch ownership (`track-1-data` … `track-6-app`) before syncing to the shared team repository.

@@ -10,10 +10,12 @@ __pycache__/
 
 # Secrets
 .env
+.streamlit/secrets.toml
 
 # Large raw data & local database (distributed via shared Drive, rebuilt via run_poc.py)
 data/raw/*.csv
 data/raw/*.zip
+data/uploaded/
 data/synthetic/
 data/external/
 data/causalpulse.duckdb
