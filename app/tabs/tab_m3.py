@@ -13,6 +13,10 @@ from src.common.schema import FindingRecord
 
 def render(details: dict, f_fdr: FindingRecord | None, f_bench: FindingRecord | None) -> None:
     st.subheader("M3: Statistical Guardrails & Known-Ground-Truth Benchmark")
+    st.caption(
+        "In plain English: Checks which region-category groups are large enough to trust, protects against false alarms "
+        "when running dozens of tests at once, and proves our fair method beats raw averages on a known-answer test."
+    )
     if f_fdr:
         st.info(f"**Guardrail Summary (`{f_fdr.module}`):** {f_fdr.business_takeaway}")
     if f_bench:

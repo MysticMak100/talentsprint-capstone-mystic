@@ -17,6 +17,7 @@ DETAILS_DIR = OUTPUTS_DIR / "details"
 DEFAULT_DB_PATH = DATA_DIR / "causalpulse.duckdb"
 FINDINGS_PATH = OUTPUTS_DIR / "findings.json"
 BRIEF_PATH = OUTPUTS_DIR / "executive_brief.md"
+BRIEF_SIMPLE_PATH = OUTPUTS_DIR / "executive_brief_simple.md"
 GROUND_TRUTH_PATH = SYNTHETIC_DATA_DIR / "synthetic_ground_truth.json"
 DAG_IMAGE_PATH = ROOT_DIR / "docs" / "assets" / "causal_dag_track4.png"
 

@@ -49,6 +49,10 @@ def _live_policy_row(
 
 def render(details: dict, finding: FindingRecord | None) -> None:
     st.subheader("M5: Causal ML (EconML CausalForestDML) & Live Targeting ROI Simulator")
+    st.caption(
+        "In plain English: Finds which exact orders are worth paying extra to ship faster — and lets you slide "
+        "shipping cost and repeat-customer value to test break-even profit live."
+    )
     if finding:
         st.info(f"**Verified Finding (`{finding.module}`):** {finding.business_takeaway}")
 

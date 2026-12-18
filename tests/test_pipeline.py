@@ -21,6 +21,7 @@ from data.ingest import extract_uploaded_olist_files, inspect_olist_dir
 from run_poc import run_pipeline
 from src.common.config import (
     BRIEF_PATH,
+    BRIEF_SIMPLE_PATH,
     DAG_IMAGE_PATH,
     DEFAULT_DB_PATH,
     DETAILS_DIR,
@@ -162,6 +163,12 @@ def test_m1_kitagawa_identity_exact_and_ops_diagnostics() -> None:
     assert "avg_carrier_transit_days" in ops
     assert "boleto_share_pct" in ops
     assert len(d["state_decomposition"]) >= 1
+    split = d.get("late_root_cause_split", [])
+    assert len(split) == 3
+    assert abs(sum(r["share_of_late_pct"] for r in split) - 100.0) <= 0.5
+    buckets = d.get("delay_buckets", [])
+    assert len(buckets) == 7
+    assert any(r["bucket"] == "2 days late" for r in buckets)
 
 
 # --- Track 2: Time-series, PELT, STL, rolling rain, holdout forecast ---
@@ -172,7 +179,13 @@ def test_m2_timeseries_and_holdout_forecast() -> None:
     assert len(d["forecast_holdout"]) >= 20
     assert d["rmse_baseline"] >= 0 and d["rmse_external"] >= 0
     assert "avg_rolling_3day_rain_mm" in d["daily_series"][0]
+    assert "late_rate_7d" in d["daily_series"][0]
     assert "r_squared" in d["exploratory_driver_ols"]
+    assert "dropped_collinear" in d["exploratory_driver_ols"]
+    eta_pad = d.get("strike_eta_padding", {})
+    assert isinstance(eta_pad, dict)
+    if eta_pad:
+        assert "padding_delta_days" in eta_pad and len(eta_pad.get("zoom_series", [])) >= 10
 
 
 # --- Track 3: Guardrails, multi-MDE sensitivity, synthetic MAE, FDR backfill ---
@@ -186,7 +199,7 @@ def test_m3_guardrails_and_synthetic_mae_proof() -> None:
     assert len(d["mde_sensitivity"]) == 3
 
 
-# --- Track 4: DAG image, PSM balance, overlap, placebo refuter, DiD, RDD ---
+# --- Track 4: DAG image, dynamic DAG, DirectLiNGAM draft, PSM balance, overlap, placebo refuter ---
 
 def test_m4_dag_image_exists() -> None:
     assert DAG_IMAGE_PATH.exists() and DAG_IMAGE_PATH.stat().st_size > 10_000
@@ -200,6 +213,12 @@ def test_m4_causal_balance_overlap_and_placebo_refuter() -> None:
     assert d["dowhy"]["placebo_passed"] is True
     assert d["rdd_eta_zero"]["n_obs_in_bandwidth"] > 500
     assert len(d["rdd_eta_zero"]["bandwidth_sensitivity"]) == 3
+    dag = d.get("dag", {})
+    assert len(dag.get("active_confounders", [])) >= 5
+    assert "digraph" in dag.get("dot", "")
+    disc = d.get("discovered_dag", {})
+    assert disc.get("exploratory_draft_requires_human_review") is True
+    assert disc.get("status") in ("ok", "skipped", "unavailable")
 
 
 def test_m4_fdr_backfilled_by_track3() -> None:
@@ -309,6 +328,20 @@ def test_m6_executive_brief_grounded_with_citations() -> None:
     assert audit["unknown_citations"] == []
 
 
+def test_m6_simple_brief_exists_and_avoids_jargon() -> None:
+    import re
+
+    assert BRIEF_SIMPLE_PATH.exists(), "Plain-English executive brief must be generated"
+    simple = BRIEF_SIMPLE_PATH.read_text(encoding="utf-8")
+    assert len(simple) > 300
+    assert "The Bottom Line" in simple
+    assert "Ideas to Test Next" in simple
+    for jargon in ("AIPW", "BH-FDR", "BY-FDR", "Kitagawa", "SMD", "CATE", "DiD", "RDD", "PSM", "PELT", "IPW"):
+        assert jargon not in simple, f"Unexpected jargon '{jargon}' found in executive_brief_simple.md"
+    assert not re.search(r"\bpp\b", simple), "Unexpected abbreviation 'pp' in executive_brief_simple.md"
+    assert not re.search(r"\[m\d+_[a-z_]+\]", simple), "Unexpected module citation bracket in simple brief"
+
+
 def test_streamlit_ingestion_metadata_audit() -> None:
     meta = json.loads((DETAILS_DIR / "ingestion_metadata.json").read_text(encoding="utf-8"))
     dq = meta["data_quality"]
@@ -322,5 +355,9 @@ def test_streamlit_app_renders_cleanly_without_exceptions() -> None:
 
     at = AppTest.from_file(str(ROOT / "app" / "main.py"), default_timeout=30)
     at.run()
-    assert not at.exception, f"Streamlit AppTest raised: {at.exception}"
+    assert not at.exception, f"Streamlit AppTest (Simple view) raised: {at.exception}"
+    assert len(at.tabs) == 0, "Default Business Summary (Simple) view should be a single clean page"
+
+    at.radio(key="dashboard_view_mode").set_value("Technical Deep-Dive (All 6 Tracks)").run()
+    assert not at.exception, f"Streamlit AppTest (Technical view) raised: {at.exception}"
     assert len(at.tabs) == 6

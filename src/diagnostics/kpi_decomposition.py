@@ -70,7 +70,7 @@ def run_m1(db_path: Path = DEFAULT_DB_PATH) -> List[FindingRecord]:
         df = con.execute(
             """
             SELECT order_id, order_date, order_month, macro_region, customer_state, category_group,
-                   value_tier, is_late_delivery, is_1_star_review, review_score,
+                   value_tier, is_late_delivery, eta_error_days, is_1_star_review, review_score,
                    order_value_brl, freight_ratio, distance_km, is_interstate,
                    seller_dispatch_delay_days, carrier_transit_days, product_volume_cm3,
                    is_boleto, is_rain_shock, is_national_holiday, is_strike_window
@@ -108,6 +108,71 @@ def run_m1(db_path: Path = DEFAULT_DB_PATH) -> List[FindingRecord]:
             4,
         ),
     }
+
+    # Exact MECE split of late orders: Carrier-only vs. Seller-only vs. Both (Track 1 SLA identity)
+    late_df = df[df["is_late_delivery"] == 1].copy()
+    late_df["sd"] = pd.to_numeric(late_df["seller_dispatch_delay_days"], errors="coerce")
+    late_df["ed"] = pd.to_numeric(late_df["eta_error_days"], errors="coerce")
+    late_valid = late_df.dropna(subset=["sd", "ed"])
+    n_late_valid = max(int(len(late_valid)), 1)
+    carrier_overrun = late_valid["ed"] - late_valid["sd"]
+    m_carrier_only = late_valid["sd"] <= 0
+    m_both = (late_valid["sd"] > 0) & (carrier_overrun > 0)
+    m_seller_only = (late_valid["sd"] > 0) & (carrier_overrun <= 0)
+    late_root_cause_split = []
+    for label, mask in [
+        ("Delivery Company Only (seller on time)", m_carrier_only),
+        ("Seller Only (carrier on time)", m_seller_only),
+        ("Both Seller & Delivery Company", m_both),
+    ]:
+        sub_l = late_valid[mask]
+        cnt = int(len(sub_l))
+        late_root_cause_split.append(
+            {
+                "cause": label,
+                "n_orders": cnt,
+                "share_of_late_pct": round(cnt / n_late_valid * 100.0, 1),
+                "one_star_rate_pct": round(float(sub_l["is_1_star_review"].mean() * 100.0), 1) if cnt else 0.0,
+            }
+        )
+
+    # Delay-bucket 1-star escalation curve (plain-English grace period & cliff)
+    ed_all = pd.to_numeric(df["eta_error_days"], errors="coerce")
+    bucket_defs = [
+        ("On time / early", ed_all <= 0),
+        ("1 day late", ed_all == 1),
+        ("2 days late", ed_all == 2),
+        ("3 days late", ed_all == 3),
+        ("4–7 days late", (ed_all >= 4) & (ed_all <= 7)),
+        ("8–14 days late", (ed_all >= 8) & (ed_all <= 14)),
+        ("15+ days late", ed_all >= 15),
+    ]
+    delay_buckets = []
+    for label, mask in bucket_defs:
+        sub_b = df[mask]
+        cnt = int(len(sub_b))
+        delay_buckets.append(
+            {
+                "bucket": label,
+                "n_orders": cnt,
+                "one_star_rate_pct": round(float(sub_b["is_1_star_review"].mean() * 100.0), 1) if cnt else 0.0,
+            }
+        )
+
+    # Route type split (Same-State vs. Cross-State, on-time vs. late)
+    route_type_split = []
+    for is_inter, r_label in [(0, "Same-State Route"), (1, "Cross-State Route")]:
+        for is_late_val, d_label in [(0, "On Time"), (1, "Late")]:
+            sub_r = df[(df["is_interstate"] == is_inter) & (df["is_late_delivery"] == is_late_val)]
+            cnt = int(len(sub_r))
+            route_type_split.append(
+                {
+                    "route_type": r_label,
+                    "delivery_status": d_label,
+                    "n_orders": cnt,
+                    "one_star_rate_pct": round(float(sub_r["is_1_star_review"].mean() * 100.0), 1) if cnt else 0.0,
+                }
+            )
 
     # Track 1 11-parameter operational diagnostics (seller vs. carrier delay, route, box, boleto)
     def _safe_mean(series: pd.Series, digits: int = 2) -> float:
@@ -173,19 +238,22 @@ def run_m1(db_path: Path = DEFAULT_DB_PATH) -> List[FindingRecord]:
 
     window_presets: Dict[str, object] = {}
     for preset_key, args in [
-        ("may_2018_strike", ("May-Jun 2018 Strike vs. Jan-Apr 2018", "2018-01-01", "2018-04-30", "2018-05-15", "2018-06-15")),
-        ("feb_mar_2018_correios", ("Feb-Mar 2018 Correios Crisis vs. Aug-Oct 2017", "2017-08-01", "2017-10-31", "2018-02-01", "2018-03-31")),
+        ("feb_mar_2018_correios", ("Feb-Mar 2018 Postal Crisis vs. Aug-Oct 2017", "2017-08-01", "2017-10-31", "2018-02-01", "2018-03-31")),
         ("nov_2017_black_friday", ("Nov 2017 Black Friday vs. Aug-Oct 2017", "2017-08-01", "2017-10-31", "2017-11-15", "2017-12-10")),
+        ("may_2018_strike", ("May-Jun 2018 Strike vs. Jan-Apr 2018", "2018-01-01", "2018-04-30", "2018-05-15", "2018-06-15")),
     ]:
         res_w = _decompose_window(*args)
         if res_w is not None:
             window_presets[preset_key] = res_w
 
-    # Save rich details for Tab 1 Streamlit visualizations
+    # Save rich details for Tab 1 & Business Summary Streamlit visualizations
     DETAILS_DIR.mkdir(parents=True, exist_ok=True)
     details_payload: Dict[str, object] = {
         "kpi_tree": kpi_tree,
         "operational_diagnostics": operational_diagnostics,
+        "late_root_cause_split": late_root_cause_split,
+        "delay_buckets": delay_buckets,
+        "route_type_split": route_type_split,
         "comparison_windows": {
             "baseline": "2018-01-01 to 2018-04-30",
             "shock": "2018-05-15 to 2018-06-15",

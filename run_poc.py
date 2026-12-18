@@ -35,7 +35,7 @@ if str(ROOT) not in sys.path:
 from data.ingest import build_duckdb
 from src.causal_inference.causal_engine import run_m4
 from src.causal_ml.uplift_engine import run_m5
-from src.common.config import BRIEF_PATH, DEFAULT_DB_PATH, DETAILS_DIR, FINDINGS_PATH
+from src.common.config import BRIEF_PATH, BRIEF_SIMPLE_PATH, DEFAULT_DB_PATH, DETAILS_DIR, FINDINGS_PATH
 from src.common.schema import FindingRecord, save_findings
 from src.copilot.brief_generator import generate_executive_brief
 from src.diagnostics.kpi_decomposition import run_m1
@@ -100,14 +100,16 @@ def run_pipeline(
     validated = save_findings(findings, FINDINGS_PATH)
     _emit(f"[✓] Validated {len(validated)} canonical 11-key records -> {FINDINGS_PATH.name}")
 
-    _emit("[6/6] Running M6: Citation-Grounded Executive Brief & Grounding Audit...")
+    _emit("[6/6] Running M6: Executive Briefs (Plain-English & Technical) + Grounding Audit...")
     _, mode_used = generate_executive_brief(
         findings_path=FINDINGS_PATH,
         output_path=BRIEF_PATH,
         provider_override=llm_provider,
         api_key_override=api_key_override,
+        tone="both",
+        simple_output_path=BRIEF_SIMPLE_PATH,
     )
-    _emit(f"[✓] Generated Executive Brief ({mode_used}) -> {BRIEF_PATH.name}")
+    _emit(f"[✓] Generated Briefs ({mode_used}) -> {BRIEF_SIMPLE_PATH.name} & {BRIEF_PATH.name}")
 
     elapsed = round(time.perf_counter() - t0, 1)
     meta["elapsed_seconds"] = elapsed

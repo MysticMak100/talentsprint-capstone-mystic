@@ -6,6 +6,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+from app.components.dag_viz import build_discovered_dag_figure, build_domain_dag_figure
 from src.common.config import DAG_IMAGE_PATH
 from src.common.schema import FindingRecord
 
@@ -17,6 +18,10 @@ def render(
     f_did: FindingRecord | None = None,
 ) -> None:
     st.subheader("M4: Causal Identification — DAG, PSM, Strike DiD, ETA=0 RDD & DoWhy Refuters")
+    st.caption(
+        "In plain English: Separates true cause-and-effect from coincidence by matching identical late and on-time orders, "
+        "checking the May 2018 strike and delivery-date cutoff, and running fake-label sanity tests."
+    )
     if f_psm:
         st.info(f"**Causal PSM & DoWhy (`{f_psm.module}`):** {f_psm.business_takeaway}")
     if f_did:
@@ -40,9 +45,28 @@ def render(
     c4.metric("DoWhy Placebo", "PASS" if dowhy.get("placebo_passed") else "CHECK", f"{dowhy.get('placebo_new_effect', 0)*100:+.2f}pp", delta_color="off")
     c5.metric("Overlap [0.05, 0.95]", f"{overlap.get('pct_overall_in_005_095', 0):.1f}%")
 
+    # Live code-generated interactive Domain DAG + optional exploratory DirectLiNGAM draft DAG
+    dag_info = details.get("dag", {})
+    st.markdown("#### Interactive Causal DAG (Generated Live from Active Dataset Columns)")
+    st.plotly_chart(build_domain_dag_figure(dag_info), width="stretch")
+    dropped_ws = dag_info.get("dropped_confounders", [])
+    if dropped_ws:
+        st.caption(f"Constant/missing confounders automatically excluded on this dataset: `{', '.join(dropped_ws)}`.")
+
+    disc_dag = details.get("discovered_dag", {})
+    with st.expander("Exploratory Draft DAG — Auto-Discovered via DirectLiNGAM (Human Must Verify)"):
+        st.warning(
+            "**Exploratory draft only — NOT used for estimation.** Causal discovery algorithms guess arrow "
+            "directions from statistical patterns alone and can occasionally flip or miss arrows on new datasets. "
+            "Always review against domain knowledge before trusting an edge."
+        )
+        st.plotly_chart(build_discovered_dag_figure(disc_dag), width="stretch")
+        if disc_dag.get("edges"):
+            st.dataframe(pd.DataFrame(disc_dag["edges"]), width="stretch", height=210)
+
     if DAG_IMAGE_PATH.exists():
-        with st.expander("View Approved Domain Causal DAG (Track 4)", expanded=True):
-            st.image(str(DAG_IMAGE_PATH), caption="Domain Causal DAG: Confounders (W) controlled; Mediators (M) & Colliders (C) excluded.", width="stretch")
+        with st.expander("Original static design diagram (docs)", expanded=False):
+            st.image(str(DAG_IMAGE_PATH), caption="Static Track 4 design diagram from docs/assets/causal_dag_track4.png.", width="stretch")
 
     col_l, col_r = st.columns(2)
     with col_l:

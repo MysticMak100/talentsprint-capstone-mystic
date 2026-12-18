@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pandas as pd
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 import streamlit as st
 
 from src.common.schema import FindingRecord
@@ -11,6 +12,10 @@ from src.common.schema import FindingRecord
 
 def render(details: dict, finding: FindingRecord | None) -> None:
     st.subheader("M2: Structural Breaks, STL Anomalies & Weather/Holiday/Macro Forecast")
+    st.caption(
+        "In plain English: Tracks sudden jumps in late deliveries over time, checks whether rain, holidays, "
+        "or strikes line up with them, and tests if weather helps forecast upcoming delays."
+    )
     if finding:
         st.info(f"**Verified Finding (`{finding.module}`):** {finding.business_takeaway}")
 
@@ -33,10 +38,13 @@ def render(details: dict, finding: FindingRecord | None) -> None:
 
     cps = details.get("changepoint_dates", [])
     trimmed = details.get("trimmed_sparse_days", 0)
+    d_start = details.get("series_start_date", "")
+    d_end = details.get("series_end_date", "")
     if cps or trimmed:
+        span_txt = f" (`{d_start}` → `{d_end}`)" if d_start and d_end else ""
         st.caption(
             f"Detected break dates: `{', '.join(cps) if cps else 'none'}`"
-            + (f" | Trimmed **{trimmed}** sparse warm-up/tail day(s) (<15 orders)." if trimmed else "")
+            + (f" | Trimmed **{trimmed}** sparse pre-ramp/tail day(s) before 7-day avg ≥ 20 orders{span_txt}." if trimmed else "")
         )
 
     # Timeline with PELT vertical lines & STL anomalies
@@ -49,6 +57,54 @@ def render(details: dict, finding: FindingRecord | None) -> None:
         fig.add_vline(x=cp, line_dash="dash", line_color="#fbbc04", line_width=1.5)
     fig.update_layout(title="Daily 1-Star Review Rate with STL Trend, Anomalies & PELT Change-Points (Dashed)", yaxis_title="1-Star Rate (%)", height=370)
     st.plotly_chart(fig, width="stretch")
+
+    # May 2018 Strike ETA-padding zoom chart
+    eta_pad = details.get("strike_eta_padding", {})
+    zoom_rows = eta_pad.get("zoom_series", []) if isinstance(eta_pad, dict) else []
+    if zoom_rows:
+        st.markdown("#### May 2018 Truckers' Strike — ETA Padding Diagnostic")
+        st.caption(
+            f"Promised checkout delivery rose **+{eta_pad['padding_delta_days']:.1f} days** during May 21–31 "
+            f"(`{eta_pad['pre_strike_promised_days']:.1f}d` → `{eta_pad['during_strike_promised_days']:.1f}d`, "
+            f"peak `{eta_pad['peak_promised_days']:.1f}d` on `{eta_pad['peak_promised_date']}`) while actual transit "
+            f"averaged `{eta_pad['during_strike_actual_days']:.1f}d` (headline late rate dipped "
+            f"`{eta_pad['pre_strike_late_pct']:.1f}%` → `{eta_pad['during_strike_late_pct']:.1f}%`)."
+        )
+        z_df = pd.DataFrame(zoom_rows)
+        fig_z = make_subplots(specs=[[{"secondary_y": True}]])
+        fig_z.add_bar(
+            x=z_df["order_date"],
+            y=z_df["late_delivery_rate"] * 100.0,
+            name="Daily Late Rate (%)",
+            marker_color="rgba(234,67,53,0.30)",
+            secondary_y=True,
+        )
+        fig_z.add_scatter(
+            x=z_df["order_date"],
+            y=z_df["avg_promised_delivery_days"],
+            name="Avg Promised Days",
+            line=dict(color="#1a73e8", width=2.4),
+            secondary_y=False,
+        )
+        fig_z.add_scatter(
+            x=z_df["order_date"],
+            y=z_df["avg_actual_delivery_days"],
+            name="Avg Actual Days",
+            line=dict(color="#202124", width=2.0, dash="dot"),
+            secondary_y=False,
+        )
+        fig_z.add_vrect(
+            x0="2018-05-21",
+            x1="2018-05-31",
+            fillcolor="rgba(147,52,230,0.14)",
+            line_width=0,
+            annotation_text="Strike Window",
+            annotation_position="top left",
+        )
+        fig_z.update_yaxes(title_text="Delivery Days", secondary_y=False)
+        fig_z.update_yaxes(title_text="Late Rate (%)", secondary_y=True)
+        fig_z.update_layout(title="Promised vs. Actual Delivery Days & Late Rate (2018-05-01 to 2018-06-20)", height=310)
+        st.plotly_chart(fig_z, width="stretch")
 
     col_l, col_r = st.columns([2, 1])
     with col_l:
@@ -72,7 +128,10 @@ def render(details: dict, finding: FindingRecord | None) -> None:
             coef_df = pd.DataFrame(
                 [{"Regressor": k, "OLS Coef (late_rate)": v} for k, v in coefs.items()]
             )
-            st.dataframe(coef_df, width="stretch", height=250)
+            st.dataframe(coef_df, width="stretch", height=230)
+        dropped_col = ols_info.get("dropped_collinear", [])
+        if dropped_col:
+            st.caption(f"Collinearity guard dropped: `{', '.join(dropped_col)}`.")
 
     if "avg_rolling_3day_rain_mm" in ts_df.columns:
         with st.expander("View Daily vs. 3-Day Rolling Rainfall (All 27 States Average)"):

@@ -31,7 +31,7 @@ from typing import Dict, List, Tuple
 import requests
 from dotenv import load_dotenv
 
-from src.common.config import BRIEF_PATH, DETAILS_DIR, FINDINGS_PATH
+from src.common.config import BRIEF_PATH, BRIEF_SIMPLE_PATH, DETAILS_DIR, FINDINGS_PATH
 from src.common.schema import FindingRecord, classify_finding_status, load_findings
 
 GROUNDING_SYSTEM_PROMPT = (
@@ -44,11 +44,35 @@ GROUNDING_SYSTEM_PROMPT = (
     "(5) Never invent statistics, dollar figures, or p-values."
 )
 
+SIMPLE_SYSTEM_PROMPT = (
+    "You are writing a friendly, crystal-clear 1-page summary for a busy store operations manager "
+    "who does NOT have a statistics background. "
+    "STRICT RULES: "
+    "(1) Use ONLY exact numbers provided in the input JSON — never invent figures. "
+    "(2) Avoid ALL technical/statistical jargon. Do NOT use abbreviations or words like: "
+    "pp, SMD, AIPW, BH-FDR, BY-FDR, FDR, Bonferroni, CATE, ATT, ATE, Kitagawa, RDD, DiD, PSM, "
+    "PELT, STL, IPW, MDE, OLS, RMSE, propensity, covariate, confounding, refuter, p-value, q-value, "
+    "or bracketed module IDs like [m4_causal_psm_dowhy]. "
+    "(3) Express percentage-point jumps as 'extra 1-star reviews per 100 late orders'. "
+    "(4) Organize into: Headline, 5 Key Findings, 3 Actions (Do Now / Pilot Next / Test Idea), "
+    "and 'Ideas to Test Next (Not Proven Yet)'."
+)
+
 
 def _fmt_pct(val: float | None) -> str:
     if val is None:
         return "N/A"
     return f"{val * 100:+.1f}pp"
+
+
+def _load_detail_safe(name: str) -> Dict[str, object]:
+    p = DETAILS_DIR / name
+    if not p.exists():
+        return {}
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
 
 
 def verify_brief_grounding(brief_md: str, findings: List[FindingRecord]) -> Dict[str, object]:
@@ -66,6 +90,202 @@ def verify_brief_grounding(brief_md: str, findings: List[FindingRecord]) -> Dict
         "has_candidate_hypothesis_section": "Candidate Hypothesis" in brief_md or "Candidate Hypotheses" in brief_md,
         "all_citations_valid": len(unknown) == 0 and len(covered) > 0,
     }
+
+
+def render_plain_english_brief(
+    findings: List[FindingRecord],
+    m1: Dict[str, object] | None = None,
+    m2: Dict[str, object] | None = None,
+    m3: Dict[str, object] | None = None,
+    m4: Dict[str, object] | None = None,
+    m5: Dict[str, object] | None = None,
+) -> str:
+    """Deterministic, jargon-free 1-page summary for business readers grounded in verified outputs."""
+    m1 = m1 if m1 is not None else _load_detail_safe("m1_details.json")
+    m2 = m2 if m2 is not None else _load_detail_safe("m2_details.json")
+    m3 = m3 if m3 is not None else _load_detail_safe("m3_details.json")
+    m4 = m4 if m4 is not None else _load_detail_safe("m4_details.json")
+    m5 = m5 if m5 is not None else _load_detail_safe("m5_details.json")
+    by_mod = {f.module: f for f in findings}
+
+    kpi = m1.get("kpi_tree", {}) if isinstance(m1, dict) else {}
+    total_orders = int(kpi.get("total_orders", 0) or 0)
+    late_rate_pct = float(kpi.get("late_delivery_rate", 0.0) or 0.0) * 100.0
+    late_share_1s = float(kpi.get("late_share_of_all_1_stars", 0.0) or 0.0) * 100.0
+    late_1s_pct = float(kpi.get("one_star_rate_late", 0.0) or 0.0) * 100.0
+    ontime_1s_pct = float(kpi.get("one_star_rate_ontime", 0.0) or 0.0) * 100.0
+
+    split_rows = m1.get("late_root_cause_split", []) if isinstance(m1, dict) else []
+    carrier_share = None
+    seller_share = None
+    both_share = None
+    for row in split_rows:
+        cause = str(row.get("cause", ""))
+        if cause.startswith("Delivery Company"):
+            carrier_share = row.get("share_of_late_pct")
+        elif cause.startswith("Seller Only"):
+            seller_share = row.get("share_of_late_pct")
+        elif cause.startswith("Both"):
+            both_share = row.get("share_of_late_pct")
+
+    psm = m4.get("psm", {}) if isinstance(m4, dict) else {}
+    f_psm = by_mod.get("m4_causal_psm_dowhy")
+    causal_lift = float(
+        psm.get("att", f_psm.causal_estimate if f_psm and f_psm.causal_estimate is not None else 0.0)
+    )
+    naive_lift = float(
+        m4.get("naive_estimate", f_psm.naive_estimate if f_psm and f_psm.naive_estimate is not None else 0.0)
+    )
+    extra_per_100 = round(causal_lift * 100.0)
+    naive_per_100 = round(naive_lift * 100.0)
+    n_pairs = int(psm.get("n_matched_pairs", 0) or 0)
+
+    did = m4.get("did_strike", {}) if isinstance(m4, dict) else {}
+    did_extra = round(float(did.get("did_estimate", 0.0) or 0.0) * 100.0, 1)
+    rdd = m4.get("rdd_eta_zero", {}) if isinstance(m4, dict) else {}
+    cliff = rdd.get("day_cliff", {}) if isinstance(rdd, dict) else {}
+
+    eta_pad = m2.get("strike_eta_padding", {}) if isinstance(m2, dict) else {}
+
+    summ3 = m3.get("summary", {}) if isinstance(m3, dict) else {}
+    n_slices = int(summ3.get("n_slices_tested", 0) or 0)
+    n_under = int(summ3.get("n_underpowered_slices", 0) or 0)
+    n_powered = max(n_slices - n_under, 0)
+
+    roi_rows = m5.get("roi_comparison", []) if isinstance(m5, dict) else []
+    roi_map = {str(r.get("policy", "")): r for r in roi_rows}
+    blanket = roi_map.get("Blanket Expedite (100% Orders)", {})
+    weather_pol = roi_map.get("Weather / Holiday Risk Policy", {})
+    smart_pol = roi_map.get("CausalForestDML Positive-ROI Policy", {})
+
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    lines = [
+        "# Plain-English Executive Summary",
+        f"_Updated: {ts}  |  Built strictly from verified numbers in this run  |  {total_orders:,} delivered orders reviewed_",
+        "",
+        "## The Bottom Line",
+    ]
+    if total_orders > 0:
+        carrier_clause = (
+            f" Almost **{carrier_share:.0f}%** of those delays happened **after** the seller handed the parcel off on time — "
+            "so the bottleneck sits mostly with shipping partners, not store sellers."
+            if carrier_share is not None
+            else ""
+        )
+        lines.append(
+            f"Only **{late_rate_pct:.1f}%** of orders arrived late, yet they generated **{late_share_1s:.1f}%** of all 1-star reviews. "
+            f"Even when we fairly compare identical orders on the same weather, distance, holiday, and price, "
+            f"a late delivery still causes roughly **{extra_per_100} extra 1-star reviews for every 100 late orders**.{carrier_clause}"
+        )
+    else:
+        lines.append(
+            f"Late deliveries remain the strongest controllable driver of 1-star reviews, "
+            f"causing roughly **{extra_per_100} extra 1-star reviews per 100 late orders** after fair comparisons."
+        )
+
+    lines.extend(["", "## 5 Key Takeaways"])
+    lines.append(
+        f"1. **Late orders carry huge review risk:** **{late_1s_pct:.1f}%** of late orders received a 1-star review, "
+        f"compared to just **{ontime_1s_pct:.1f}%** of on-time orders."
+    )
+    if carrier_share is not None and seller_share is not None and both_share is not None:
+        lines.append(
+            f"2. **Who is responsible for delays:** Among late orders, **{carrier_share:.1f}%** were delayed by the "
+            f"delivery company alone (seller shipped on time), **{seller_share:.1f}%** by the seller alone, "
+            f"and **{both_share:.1f}%** by both."
+        )
+    else:
+        lines.append(
+            "2. **Fair comparison confirms it is not just bad weather:** Comparing matched late and on-time orders "
+            f"({n_pairs:,} pairs) leaves **{extra_per_100}** extra 1-star reviews per 100 late orders "
+            f"(vs. **{naive_per_100}** in a raw side-by-side count)."
+        )
+
+    if cliff.get("day_0_rate") is not None and cliff.get("day_2_rate") is not None:
+        d0 = cliff["day_0_rate"] * 100.0
+        d1 = (cliff.get("day_1_rate") or 0.0) * 100.0
+        d2 = cliff["day_2_rate"] * 100.0
+        d3 = (cliff.get("day_3_rate") or 0.0) * 100.0
+        lines.append(
+            f"3. **Customers give roughly a 1-day grace period:** 1-star rates sit at **{d0:.1f}%** on the promised day "
+            f"and **{d1:.1f}%** at 1 day late, then jump sharply to **{d2:.1f}%** by 2 days late and **{d3:.1f}%** by 3 days late."
+        )
+    else:
+        lines.append(
+            "3. **Delays compound quickly:** 1-star ratings climb steeply once a package slips past the first day late."
+        )
+
+    if eta_pad and eta_pad.get("padding_delta_days") is not None:
+        lines.append(
+            f"4. **External shocks can look hidden on paper:** During the May 2018 truckers' strike, checkout delivery promises "
+            f"were stretched by **+{eta_pad['padding_delta_days']:.1f} days** on average "
+            f"({eta_pad['pre_strike_promised_days']:.1f} to {eta_pad['during_strike_promised_days']:.1f} days, peaking at "
+            f"**{eta_pad['peak_promised_days']:.1f} days**), which hid some new delays in the headline late rate — "
+            f"yet highway-heavy Southeast & South regions still saw **{did_extra:+.1f}** extra 1-star reviews per 100 orders "
+            "compared to less-affected regions."
+        )
+    else:
+        lines.append(
+            f"4. **Highway-heavy regions felt the May 2018 strike harder:** Southeast & South routes saw "
+            f"**{did_extra:+.1f}** extra 1-star reviews per 100 orders compared to other regions during the strike window."
+        )
+
+    if smart_pol and blanket:
+        lines.append(
+            f"5. **Upgrading every order loses money — targeting works:** Upgrading shipping on **100%** of orders "
+            f"would **lose R$ {abs(float(blanket.get('net_profit_brl', 0))):,.0f}** "
+            f"({float(blanket.get('roi_pct', 0)):+.0f}% return), and upgrading only rainy/holiday orders would "
+            f"**{'lose' if float(weather_pol.get('net_profit_brl', 0)) < 0 else 'earn'} R$ {abs(float(weather_pol.get('net_profit_brl', 0))):,.0f}**. "
+            f"Instead, upgrading only the highest-risk, highest-value **{float(smart_pol.get('pct_orders_targeted', 0)):.1f}%** "
+            f"of orders turns a profit of **R$ {float(smart_pol.get('net_profit_brl', 0)):,.0f}** "
+            f"(**{float(smart_pol.get('roi_pct', 0)):+.0f}%** return) on the unseen test orders."
+        )
+    else:
+        lines.append(
+            "5. **Targeted shipping beats blanket upgrades:** Focusing expedited shipping only on the small set of "
+            "expensive, high-risk orders outperforms upgrading every order."
+        )
+
+    if n_slices > 0:
+        lines.append("")
+        lines.append(
+            f"> **A quick data-size note:** Out of **{n_slices}** region-and-category groups tested, "
+            f"only **{n_powered}** have enough order volume for high-confidence standalone bets; "
+            f"the remaining **{n_under}** are too small to act on alone without risking noisy decisions."
+        )
+
+    lines.extend(
+        [
+            "",
+            "## 3 Recommended Actions",
+            (
+                f"- **🟢 Do Now — Fix carrier transit on key routes (not sellers):** "
+                "Because the vast majority of delays happen in transit, prioritize faster backup carriers and route monitoring "
+                f"on the **{n_powered}** largest region-category markets — especially cross-state routes and Southeast/South corridors."
+            ),
+            (
+                "- **🟡 Pilot Next — Upgrade only the top high-value, high-risk orders:** "
+                + (
+                    f"Run a small live test on the top **{float(smart_pol.get('pct_orders_targeted', 0)):.1f}%** of orders "
+                    "flagged by our targeting model instead of paying for blanket shipping upgrades. "
+                    "Try the 2 profit sliders on the Business Summary tab to test your own shipping cost."
+                    if smart_pol
+                    else "Run a small live test upgrading only the most expensive, delay-prone orders."
+                )
+            ),
+            (
+                "- **⚪ Test Idea — Rescue orders before Day 2 late:** "
+                "Because customers are mostly forgiving at Day 0 and 1 day late, trigger proactive alerts or support "
+                "outreach on parcels that risk crossing 2 days late rather than reacting at every tiny 1-day slip."
+            ),
+            "",
+            "## Ideas to Test Next (Not Proven Yet)",
+            "- Sending a friendly text or email update with a revised delivery window when heavy 3-day rain slows a corridor.",
+            "- Adding automatic delivery-window cushions ahead of major national holidays on long cross-state routes.",
+            "- Checking whether offering a small future-order voucher to a 2-day-late buyer reduces 1-star ratings more cheaply than express shipping.",
+        ]
+    )
+    return "\n".join(lines).strip() + "\n"
 
 
 def render_offline_grounded_brief(findings: List[FindingRecord]) -> str:
@@ -150,10 +370,15 @@ def render_offline_grounded_brief(findings: List[FindingRecord]) -> str:
     return "\n".join(lines).strip() + "\n"
 
 
-def _call_gemini(prompt_payload: str, api_key: str, model: str) -> str:
+def _call_gemini(
+    prompt_payload: str,
+    api_key: str,
+    model: str,
+    system_prompt: str = GROUNDING_SYSTEM_PROMPT,
+) -> str:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
     body = {
-        "system_instruction": {"parts": [{"text": GROUNDING_SYSTEM_PROMPT}]},
+        "system_instruction": {"parts": [{"text": system_prompt}]},
         "contents": [{"parts": [{"text": prompt_payload}]}],
         "generationConfig": {"temperature": 0.1},
     }
@@ -162,14 +387,19 @@ def _call_gemini(prompt_payload: str, api_key: str, model: str) -> str:
     return resp.json()["candidates"][0]["content"]["parts"][0]["text"]
 
 
-def _call_openai(prompt_payload: str, api_key: str, model: str) -> str:
+def _call_openai(
+    prompt_payload: str,
+    api_key: str,
+    model: str,
+    system_prompt: str = GROUNDING_SYSTEM_PROMPT,
+) -> str:
     url = "https://api.openai.com/v1/chat/completions"
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     body = {
         "model": model,
         "temperature": 0.1,
         "messages": [
-            {"role": "system", "content": GROUNDING_SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": prompt_payload},
         ],
     }
@@ -178,58 +408,92 @@ def _call_openai(prompt_payload: str, api_key: str, model: str) -> str:
     return resp.json()["choices"][0]["message"]["content"]
 
 
-def generate_executive_brief(
-    findings_path: Path = FINDINGS_PATH,
-    output_path: Path = BRIEF_PATH,
-    provider_override: str | None = None,
-    api_key_override: str | None = None,
+def _run_llm_or_empty(
+    provider: str,
+    user_prompt: str,
+    system_prompt: str,
+    api_key_override: str | None,
 ) -> Tuple[str, str]:
-    """Generate citation-grounded Executive Brief via configured provider or offline fallback."""
-    load_dotenv()
-    findings = load_findings(findings_path)
-    provider = (provider_override or os.getenv("LLM_PROVIDER", "offline")).strip().lower()
-    payload_json = json.dumps([f.model_dump(mode="json") for f in findings], indent=2)
-    user_prompt = (
-        "Write a crisp 1-page Executive Decision Brief in Markdown grounded strictly in these "
-        f"verified CausalPulse findings:\n\n```json\n{payload_json}\n```"
-    )
-
-    used_mode = "offline_deterministic"
-    brief_md = ""
-
     if provider == "gemini":
         key = (api_key_override or os.getenv("GEMINI_API_KEY", "")).strip()
         model = os.getenv("GEMINI_MODEL", "gemini-2.0-flash").strip()
         if key:
             try:
-                brief_md = _call_gemini(user_prompt, key, model)
-                used_mode = f"gemini:{model}"
+                return _call_gemini(user_prompt, key, model, system_prompt=system_prompt), f"gemini:{model}"
             except Exception:
-                brief_md = ""
+                return "", "offline_deterministic"
     elif provider == "openai":
         key = (api_key_override or os.getenv("OPENAI_API_KEY", "")).strip()
         model = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
         if key:
             try:
-                brief_md = _call_openai(user_prompt, key, model)
-                used_mode = f"openai:{model}"
+                return _call_openai(user_prompt, key, model, system_prompt=system_prompt), f"openai:{model}"
             except Exception:
-                brief_md = ""
+                return "", "offline_deterministic"
+    return "", "offline_deterministic"
 
-    if not brief_md:
-        brief_md = render_offline_grounded_brief(findings)
-        used_mode = "offline_deterministic"
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(brief_md, encoding="utf-8")
+def generate_executive_brief(
+    findings_path: Path = FINDINGS_PATH,
+    output_path: Path = BRIEF_PATH,
+    provider_override: str | None = None,
+    api_key_override: str | None = None,
+    tone: str = "both",
+    simple_output_path: Path = BRIEF_SIMPLE_PATH,
+) -> Tuple[str, str]:
+    """Generate technical and/or plain-English Executive Brief via LLM or offline template."""
+    load_dotenv()
+    findings = load_findings(findings_path)
+    provider = (provider_override or os.getenv("LLM_PROVIDER", "offline")).strip().lower()
+    payload_json = json.dumps([f.model_dump(mode="json") for f in findings], indent=2)
 
-    grounding_audit = verify_brief_grounding(brief_md, findings)
+    want_tech = tone in ("both", "technical")
+    want_simple = tone in ("both", "simple")
+
+    tech_md = ""
+    tech_mode = "offline_deterministic"
+    if want_tech:
+        user_prompt = (
+            "Write a crisp 1-page Executive Decision Brief in Markdown grounded strictly in these "
+            f"verified CausalPulse findings:\n\n```json\n{payload_json}\n```"
+        )
+        tech_md, tech_mode = _run_llm_or_empty(provider, user_prompt, GROUNDING_SYSTEM_PROMPT, api_key_override)
+        if not tech_md:
+            tech_md = render_offline_grounded_brief(findings)
+            tech_mode = "offline_deterministic"
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(tech_md, encoding="utf-8")
+
+    simple_md = ""
+    simple_mode = "offline_deterministic"
+    if want_simple:
+        m1 = _load_detail_safe("m1_details.json")
+        m2 = _load_detail_safe("m2_details.json")
+        m3 = _load_detail_safe("m3_details.json")
+        m4 = _load_detail_safe("m4_details.json")
+        m5 = _load_detail_safe("m5_details.json")
+        simple_prompt = (
+            "Rewrite these verified findings into a friendly, zero-jargon 1-page summary for a store manager "
+            "using ONLY the exact numbers below:\n\n"
+            f"```json\n{payload_json}\n```"
+        )
+        simple_md, simple_mode = _run_llm_or_empty(provider, simple_prompt, SIMPLE_SYSTEM_PROMPT, api_key_override)
+        if not simple_md:
+            simple_md = render_plain_english_brief(findings, m1=m1, m2=m2, m3=m3, m4=m4, m5=m5)
+            simple_mode = "offline_deterministic"
+        simple_output_path.parent.mkdir(parents=True, exist_ok=True)
+        simple_output_path.write_text(simple_md, encoding="utf-8")
+
+    audit_source = tech_md if tech_md else (output_path.read_text(encoding="utf-8") if output_path.exists() else "")
+    grounding_audit = verify_brief_grounding(audit_source, findings) if audit_source else verify_brief_grounding("", findings)
     DETAILS_DIR.mkdir(parents=True, exist_ok=True)
     (DETAILS_DIR / "m6_details.json").write_text(
         json.dumps(
             {
                 "provider_requested": provider,
-                "mode_used": used_mode,
+                "mode_used": tech_mode if want_tech else simple_mode,
+                "simple_mode_used": simple_mode,
+                "simple_brief_generated": bool(simple_output_path.exists()),
                 "n_findings_cited": grounding_audit["n_modules_cited"],
                 "grounding_audit": grounding_audit,
             },
@@ -237,7 +501,9 @@ def generate_executive_brief(
         ),
         encoding="utf-8",
     )
-    return brief_md, used_mode
+    if tone == "simple":
+        return simple_md, simple_mode
+    return tech_md, tech_mode
 
 
 if __name__ == "__main__":

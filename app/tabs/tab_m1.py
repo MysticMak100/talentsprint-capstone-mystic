@@ -11,6 +11,10 @@ from src.common.schema import FindingRecord
 
 def render(details: dict, finding: FindingRecord | None) -> None:
     st.subheader("M1: KPI Tree, Operational Diagnostics & Kitagawa Mix-Shift")
+    st.caption(
+        "In plain English: Pinpoints whether 1-star review spikes came from delivery companies, sellers, "
+        "specific regions/categories getting worse, or simply selling more in harder categories."
+    )
     if finding:
         st.info(f"**Verified Finding (`{finding.module}`):** {finding.business_takeaway}")
 
@@ -39,6 +43,76 @@ def render(details: dict, finding: FindingRecord | None) -> None:
         o3.metric("Avg Shipping Distance", f"{ops.get('avg_distance_km', 0):,.0f} km")
         o4.metric("Interstate Orders", f"{ops.get('interstate_share_pct', 0):.1f}%")
         o5.metric("Boleto Payment Share", f"{ops.get('boleto_share_pct', 0):.1f}%")
+
+    # New operational breakdown row: Carrier vs Seller vs Both, Delay Buckets, Same-State vs Cross-State
+    split_rows = details.get("late_root_cause_split", [])
+    bucket_rows = details.get("delay_buckets", [])
+    route_rows = details.get("route_type_split", [])
+    if split_rows or bucket_rows or route_rows:
+        d_c1, d_c2, d_c3 = st.columns(3)
+        with d_c1:
+            if split_rows:
+                sp_df = pd.DataFrame(split_rows).iloc[::-1]
+                fig_sp = go.Figure()
+                fig_sp.add_bar(
+                    y=sp_df["cause"],
+                    x=sp_df["share_of_late_pct"],
+                    orientation="h",
+                    marker_color=["#5f6368", "#fbbc04", "#1a73e8"][: len(sp_df)],
+                    text=[f"{p:.1f}%" for p in sp_df["share_of_late_pct"]],
+                    textposition="outside",
+                )
+                fig_sp.update_layout(
+                    title="MECE Late-Order Split: Carrier vs. Seller",
+                    xaxis_title="Share of Late Orders (%)",
+                    xaxis=dict(range=[0, max(float(sp_df["share_of_late_pct"].max()) * 1.25, 20)]),
+                    height=300,
+                    margin=dict(l=10, r=20, t=40, b=35),
+                )
+                st.plotly_chart(fig_sp, width="stretch")
+        with d_c2:
+            if bucket_rows:
+                b_df = pd.DataFrame(bucket_rows)
+                fig_bk = go.Figure()
+                fig_bk.add_bar(
+                    x=b_df["bucket"],
+                    y=b_df["one_star_rate_pct"],
+                    marker_color="#ea4335",
+                    text=[f"{v:.0f}%" for v in b_df["one_star_rate_pct"]],
+                    textposition="outside",
+                )
+                fig_bk.update_layout(
+                    title="1-Star Rate by Delay Bucket",
+                    yaxis_title="1-Star Rate (%)",
+                    yaxis=dict(range=[0, min(max(float(b_df["one_star_rate_pct"].max()) * 1.2, 20), 108)]),
+                    height=300,
+                    margin=dict(l=10, r=15, t=40, b=35),
+                )
+                st.plotly_chart(fig_bk, width="stretch")
+        with d_c3:
+            if route_rows:
+                r_df = pd.DataFrame(route_rows)
+                fig_rt = go.Figure()
+                for status, color in [("On Time", "#1a73e8"), ("Late", "#ea4335")]:
+                    sub = r_df[r_df["delivery_status"] == status]
+                    if not sub.empty:
+                        fig_rt.add_bar(
+                            name=status,
+                            x=sub["route_type"],
+                            y=sub["one_star_rate_pct"],
+                            marker_color=color,
+                            text=[f"{v:.1f}%" for v in sub["one_star_rate_pct"]],
+                            textposition="outside",
+                        )
+                fig_rt.update_layout(
+                    title="Same-State vs. Cross-State 1-Star Rate",
+                    barmode="group",
+                    yaxis_title="1-Star Rate (%)",
+                    yaxis=dict(range=[0, min(max(float(r_df["one_star_rate_pct"].max()) * 1.25, 20), 108)]),
+                    height=300,
+                    margin=dict(l=10, r=15, t=40, b=35),
+                )
+                st.plotly_chart(fig_rt, width="stretch")
 
     presets = details.get("window_presets", {})
     ctrl_l, ctrl_r = st.columns([2, 1])

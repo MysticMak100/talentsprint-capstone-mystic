@@ -48,17 +48,26 @@ def run_m2(db_path: Path = DEFAULT_DB_PATH) -> List[FindingRecord]:
 
     df["order_date"] = pd.to_datetime(df["order_date"])
 
-    # Trim ultra-sparse warm-up/tail days (e.g., 1-order Sep 2016 in real Olist) when dense history exists
-    dense_days = df[df["orders_count"] >= MIN_DAILY_ORDERS_FOR_TS]
+    # Trim sparse pre-ramp empty-day plateau (e.g., 102 zero-order late-2016 days in real Olist)
+    full_pre = df.set_index("order_date").reindex(
+        pd.date_range(df["order_date"].min(), df["order_date"].max(), freq="D")
+    )
+    full_pre.index.name = "order_date"
+    full_pre["orders_count"] = full_pre["orders_count"].fillna(0.0)
+    roll7_orders = full_pre["orders_count"].rolling(7, min_periods=7).mean()
+    is_active = roll7_orders >= max(MIN_DAILY_ORDERS_FOR_TS, 20)
+    run_id = (is_active != is_active.shift(1)).cumsum()
+    active_runs = is_active[is_active].groupby(run_id[is_active]).size()
     trimmed_sparse_days = 0
-    if len(dense_days) >= 180:
-        d_start, d_end = dense_days["order_date"].min(), dense_days["order_date"].max()
-        trimmed_sparse_days = int(((df["order_date"] < d_start) | (df["order_date"] > d_end)).sum())
-        df = df[(df["order_date"] >= d_start) & (df["order_date"] <= d_end)].copy()
-
-    full_idx = pd.date_range(df["order_date"].min(), df["order_date"].max(), freq="D")
-    df = df.set_index("order_date").reindex(full_idx)
-    df.index.name = "order_date"
+    if not active_runs.empty and int(active_runs.max()) >= 180:
+        best_run = active_runs.idxmax()
+        best_idx = is_active[is_active & (run_id == best_run)].index
+        d_start = best_idx.min() - pd.Timedelta(days=6)
+        d_end = full_pre[full_pre["orders_count"] >= MIN_DAILY_ORDERS_FOR_TS].index.max()
+        trimmed_sparse_days = int(((full_pre.index < d_start) | (full_pre.index > d_end)).sum())
+        df = full_pre.loc[d_start:d_end].copy()
+    else:
+        df = full_pre.copy()
 
     # Clean calendar continuity handling
     for col in ("orders_count", "gmv_brl"):
@@ -67,6 +76,8 @@ def run_m2(db_path: Path = DEFAULT_DB_PATH) -> List[FindingRecord]:
         "one_star_rate",
         "late_delivery_rate",
         "avg_review_score",
+        "avg_promised_delivery_days",
+        "avg_actual_delivery_days",
         "avg_precip_mm",
         "avg_seller_precip_mm",
         "avg_rolling_3day_rain_mm",
@@ -85,6 +96,7 @@ def run_m2(db_path: Path = DEFAULT_DB_PATH) -> List[FindingRecord]:
 
     # 1. ruptures PELT Change-Point Detection on 7-day rolling late delivery & 1-star rates
     smooth_late = df["late_delivery_rate"].rolling(7, min_periods=1, center=True).mean().to_numpy()
+    df["late_rate_7d"] = smooth_late
     signal_2d = np.column_stack(
         [
             (smooth_late - smooth_late.mean()) / max(smooth_late.std(), 1e-6),
@@ -121,6 +133,30 @@ def run_m2(db_path: Path = DEFAULT_DB_PATH) -> List[FindingRecord]:
     n_anomalies = int(len(anomalies_df))
     ext_explained_pct = (anomalies_with_ext / max(n_anomalies, 1)) * 100.0
 
+    # May 2018 Strike ETA-padding diagnostic (Track 2 insight: promised windows jumped +9d!)
+    pre_s = df[(df["order_date"] >= "2018-05-01") & (df["order_date"] <= "2018-05-20")]
+    dur_s = df[(df["order_date"] >= "2018-05-21") & (df["order_date"] <= "2018-05-31")]
+    zoom_s = df[(df["order_date"] >= "2018-05-01") & (df["order_date"] <= "2018-06-20")].copy()
+    strike_eta_padding: Dict[str, object] = {}
+    if len(pre_s) >= 5 and len(dur_s) >= 5:
+        pre_prom = float(pre_s["avg_promised_delivery_days"].mean())
+        dur_prom = float(dur_s["avg_promised_delivery_days"].mean())
+        peak_row = zoom_s.loc[zoom_s["avg_promised_delivery_days"].idxmax()]
+        strike_eta_padding = {
+            "pre_strike_promised_days": round(pre_prom, 1),
+            "during_strike_promised_days": round(dur_prom, 1),
+            "padding_delta_days": round(dur_prom - pre_prom, 1),
+            "peak_promised_days": round(float(peak_row["avg_promised_delivery_days"]), 1),
+            "peak_promised_date": peak_row["order_date"].strftime("%Y-%m-%d"),
+            "pre_strike_actual_days": round(float(pre_s["avg_actual_delivery_days"].mean()), 1),
+            "during_strike_actual_days": round(float(dur_s["avg_actual_delivery_days"].mean()), 1),
+            "pre_strike_late_pct": round(float(pre_s["late_delivery_rate"].mean() * 100.0), 1),
+            "during_strike_late_pct": round(float(dur_s["late_delivery_rate"].mean() * 100.0), 1),
+            "zoom_series": zoom_s.assign(order_date=zoom_s["order_date"].dt.strftime("%Y-%m-%d"))[
+                ["order_date", "avg_promised_delivery_days", "avg_actual_delivery_days", "late_delivery_rate"]
+            ].round(4).to_dict(orient="records"),
+        }
+
     # 3. External-Signal Forecast (Out-of-Time Holdout: last 20% of timeline)
     fc = df.copy()
     fc["lag_1"] = fc["late_delivery_rate"].shift(1)
@@ -133,7 +169,6 @@ def run_m2(db_path: Path = DEFAULT_DB_PATH) -> List[FindingRecord]:
     train_df, test_df = fc.iloc[:split_idx], fc.iloc[split_idx:].copy()
 
     base_cols = ["lag_1", "lag_7", "roll_7", "dow"]
-    # Daily external signals observed across both train & holdout windows (incl. Track 1 rolling 3-day rain)
     ext_cols = base_cols + [
         "avg_precip_mm",
         "avg_seller_precip_mm",
@@ -155,35 +190,47 @@ def run_m2(db_path: Path = DEFAULT_DB_PATH) -> List[FindingRecord]:
     rmse_ext = float(np.sqrt(mean_squared_error(test_df["late_delivery_rate"], test_df["pred_external"])))
     rmse_gain_pct = ((rmse_base - rmse_ext) / max(rmse_base, 1e-6)) * 100.0
 
-    # Exploratory in-sample OLS driver summary (Track 2 diagnostic — distinct from holdout forecast!)
+    # Exploratory in-sample OLS driver summary (with collinearity guard: drop usd_brl if |r|>0.85 w/ cpi)
     ols_candidates = [
-        "avg_precip_mm",
-        "avg_seller_precip_mm",
         "avg_rolling_3day_rain_mm",
         "is_national_holiday",
         "is_black_friday_window",
         "is_strike_window",
-        "usd_brl_rate",
         "br_cpi_index",
+        "usd_brl_rate",
     ]
     active_ols = [c for c in ols_candidates if df[c].nunique() > 1]
-    driver_summary: Dict[str, object] = {"r_squared": 0.0, "active_regressors": active_ols, "coefficients": {}}
+    dropped_collinear: List[str] = []
+    if "usd_brl_rate" in active_ols and "br_cpi_index" in active_ols:
+        corr_val = float(df["usd_brl_rate"].corr(df["br_cpi_index"]))
+        if np.isfinite(corr_val) and abs(corr_val) > 0.85:
+            active_ols.remove("usd_brl_rate")
+            dropped_collinear.append(f"usd_brl_rate (r={corr_val:.2f} with br_cpi_index)")
+
+    driver_summary: Dict[str, object] = {
+        "r_squared": 0.0,
+        "active_regressors": active_ols,
+        "dropped_collinear": dropped_collinear,
+        "coefficients": {},
+    }
     if active_ols:
         X_ols = sm.add_constant(df[active_ols].astype(float), has_constant="add")
         ols_fit = sm.OLS(df["late_delivery_rate"].astype(float), X_ols).fit()
         driver_summary = {
             "r_squared": round(float(ols_fit.rsquared), 4),
             "active_regressors": active_ols,
+            "dropped_collinear": dropped_collinear,
             "coefficients": {c: round(float(ols_fit.params[c]), 5) for c in active_ols},
         }
 
-    # Save details for Streamlit Tab 2
+    # Save details for Streamlit Tab 2 & Business Summary
     DETAILS_DIR.mkdir(parents=True, exist_ok=True)
     ts_records = df[
         [
             "order_date",
             "orders_count",
             "late_delivery_rate",
+            "late_rate_7d",
             "one_star_rate",
             "stl_trend",
             "stl_resid",
@@ -209,6 +256,8 @@ def run_m2(db_path: Path = DEFAULT_DB_PATH) -> List[FindingRecord]:
 
     details_payload: Dict[str, object] = {
         "trimmed_sparse_days": trimmed_sparse_days,
+        "series_start_date": ts_records["order_date"].iloc[0] if len(ts_records) else "",
+        "series_end_date": ts_records["order_date"].iloc[-1] if len(ts_records) else "",
         "changepoint_dates": changepoint_dates,
         "n_anomalies": n_anomalies,
         "anomalies_overlapping_external_shocks": anomalies_with_ext,
@@ -216,6 +265,7 @@ def run_m2(db_path: Path = DEFAULT_DB_PATH) -> List[FindingRecord]:
         "rmse_baseline": round(rmse_base, 4),
         "rmse_external": round(rmse_ext, 4),
         "rmse_improvement_pct": round(rmse_gain_pct, 1),
+        "strike_eta_padding": strike_eta_padding,
         "exploratory_driver_ols": driver_summary,
         "daily_series": ts_records.round(4).to_dict(orient="records"),
         "forecast_holdout": fc_records.round(4).to_dict(orient="records"),
