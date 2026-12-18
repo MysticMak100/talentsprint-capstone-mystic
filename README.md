@@ -46,9 +46,10 @@ pytest -v
 ```
 
 ### Using the Real Kaggle Olist Dataset
-1. Download the [Brazilian E-Commerce Public Dataset by Olist](https://www.kaggle.com/datasets/olistbr/brazilian-ecommerce) (9 CSVs, ~45 MB zipped / ~121 MB unzipped).
-2. Either **upload `archive.zip` (or the 9 CSVs) directly in the Streamlit sidebar** and click **▶ Run Full Analysis (M1 → M6)**, **or** unzip the 9 CSVs into `data/raw/` and run `python run_poc.py`.
+1. **1-click inside Streamlit (easiest):** Keep **Preloaded Real Olist (95,824 orders)** selected and click **▶ Run Full Analysis (M1 → M6)** — the app automatically downloads the read-only `olist_brazilian_ecommerce.zip` (~44 MB) attached to the repository's `data-v1` GitHub Release (or your custom `OLIST_DATA_URL` secret/env var).
+2. **Manual upload / local run:** Download the [Brazilian E-Commerce Public Dataset by Olist](https://www.kaggle.com/datasets/olistbr/brazilian-ecommerce) (9 CSVs, ~44 MB zipped / ~121 MB unzipped), and either upload `archive.zip` (or the 9 CSVs) in the Streamlit sidebar or unzip them into `data/raw/` and run `python run_poc.py`.
 3. Never commit `.csv`, `.zip`, `.duckdb`, or `.env` files to Git (`.gitignore` excludes them automatically).
+4. **Attribution:** *Brazilian E-Commerce Public Dataset by Olist* (Olist & André Sionek, 2018), licensed under **CC BY-NC-SA 4.0** (non-commercial educational use).
 
 ---
 

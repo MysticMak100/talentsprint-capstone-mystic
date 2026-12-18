@@ -8,6 +8,7 @@ Deploy: Hugging Face Spaces (recommended for live ML compute, 16 GB free RAM) or
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -18,10 +19,16 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from app.tabs import tab_m1, tab_m2, tab_m3, tab_m4, tab_m5, tab_m6
-from data.ingest import extract_uploaded_olist_files, inspect_olist_dir
+from data.ingest import (
+    download_olist_zip_from_url,
+    extract_uploaded_olist_files,
+    has_real_olist_csvs,
+    inspect_olist_dir,
+)
 from run_poc import run_pipeline
 from src.common.config import (
     BRIEF_PATH,
+    DEFAULT_OLIST_DATA_URL,
     DETAILS_DIR,
     FINDINGS_PATH,
     OLIST_REQUIRED_FILES,
@@ -38,16 +45,22 @@ st.set_page_config(
 )
 
 
+def _get_secret_or_env(name: str, default: str | None = None) -> str | None:
+    """Safely read an optional setting from Streamlit secrets or environment variables."""
+    try:
+        val = st.secrets.get(name, None)
+        if val:
+            return str(val).strip()
+    except Exception:
+        pass
+    env_val = os.getenv(name, "").strip()
+    return env_val if env_val else default
+
+
 def _get_secret_api_key(provider: str) -> str | None:
     """Safely read optional LLM API key from Streamlit secrets if deployed in the cloud."""
     key_name = "GEMINI_API_KEY" if provider == "gemini" else ("OPENAI_API_KEY" if provider == "openai" else "")
-    if not key_name:
-        return None
-    try:
-        val = st.secrets.get(key_name, None)
-        return str(val).strip() if val else None
-    except Exception:
-        return None
+    return _get_secret_or_env(key_name) if key_name else None
 
 
 def _clear_outputs() -> None:
@@ -67,10 +80,16 @@ def _execute_live_pipeline(
     n_orders: int,
     skip_api: bool,
     llm_provider: str,
+    auto_download_url: str | None = None,
 ) -> None:
     api_key = _get_secret_api_key(llm_provider)
     with st.status("Running CausalPulse end-to-end (M1 → M6)...", expanded=True) as status:
         try:
+            if auto_download_url and raw_dir is not None and not has_real_olist_csvs(raw_dir):
+                st.write("⬇️ Downloading preloaded Real Kaggle Olist dataset (~44 MB ZIP)...")
+                download_olist_zip_from_url(url=auto_download_url, target_dir=raw_dir)
+                st.write("✅ Extracted all 9/9 real Olist CSVs into `data/raw/` (cached for this session).")
+
             def _on_step(msg: str) -> None:
                 st.write(msg)
 
@@ -92,25 +111,26 @@ def _execute_live_pipeline(
 
 st.title("CausalPulse: Context-Aware Causal AI & Root-Cause Workbench")
 st.caption(
-    "Olist Brazilian E-Commerce (2016–2018) + Open-Meteo 27-State Weather & 3-Day Rain + "
+    "Olist Brazilian E-Commerce (2016–2018, CC BY-NC-SA 4.0) + Open-Meteo 27-State Weather & 3-Day Rain + "
     "Nager.Date Holidays + FRED Macro | 100% Open-Source"
 )
 
 raw_present, raw_missing = inspect_olist_dir(RAW_DATA_DIR)
 raw_ready = len(raw_missing) == 0
+preload_url = _get_secret_or_env("OLIST_DATA_URL", DEFAULT_OLIST_DATA_URL)
 
 # Sidebar: 3-step live dataset loader & pipeline runner
 with st.sidebar:
     st.header("1. Load Dataset")
     mode_options = [
-        "Preloaded Real Olist (data/raw/)",
+        "Preloaded Real Olist (95,824 orders)",
         "Upload Olist ZIP or 9 CSVs",
         "Built-in Synthetic Olist (Demo)",
     ]
-    default_mode_idx = 0 if raw_ready else 1
-    data_mode = st.radio("Choose input source", mode_options, index=default_mode_idx)
+    data_mode = st.radio("Choose input source", mode_options, index=0)
 
     selected_raw_dir: Path | None = None
+    auto_dl_url: str | None = None
     force_synth = False
     n_synth_orders = 5000
     can_run = True
@@ -118,20 +138,25 @@ with st.sidebar:
     if data_mode == mode_options[0]:
         selected_raw_dir = RAW_DATA_DIR
         if raw_ready:
-            st.success(f"All {len(OLIST_REQUIRED_FILES)}/9 real Olist CSVs detected in `data/raw/`.")
+            st.success(f"Ready: all {len(OLIST_REQUIRED_FILES)}/9 real Olist CSVs loaded in `data/raw/`.")
         else:
-            can_run = False
-            st.warning(
-                f"Found {len(raw_present)}/9 CSVs in `data/raw/`. Switch to **Upload Olist ZIP or 9 CSVs** "
-                "or **Built-in Synthetic Olist (Demo)**."
+            auto_dl_url = preload_url
+            st.info(
+                "Ready for 1-click run! Clicking **Run Full Analysis** below will automatically download "
+                "all **9 real Kaggle Olist CSVs** (~44 MB ZIP, CC BY-NC-SA 4.0) into this session — "
+                "no manual upload needed."
             )
-            with st.expander("View missing CSV files"):
-                for fname in raw_missing:
-                    st.markdown(f"- Missing: `{fname}`")
+            with st.expander("Advanced: override dataset ZIP URL"):
+                custom_url = st.text_input(
+                    "Direct ZIP or Google Drive file URL",
+                    value=preload_url or "",
+                    help="Defaults to the read-only GitHub Release bundle (never committed to Git).",
+                )
+                auto_dl_url = custom_url.strip() or preload_url
 
     elif data_mode == mode_options[1]:
         selected_raw_dir = UPLOADED_DATA_DIR
-        st.caption("Upload the single Kaggle `archive.zip` (~45 MB) **or** select all 9 Olist CSV files (up to 250 MB).")
+        st.caption("Upload the single Kaggle `archive.zip` (~44 MB) **or** select all 9 Olist CSV files (up to 250 MB).")
         uploaded_files = st.file_uploader(
             "Drop Olist ZIP or CSV files",
             type=["zip", "csv"],
@@ -169,9 +194,9 @@ with st.sidebar:
             max_value=12000,
             value=5000,
             step=1000,
-            help="Generates all 9 Olist-shaped CSVs with known rain/holiday/strike confounding.",
+            help="Generates computer-simulated Olist-shaped CSVs with known rain/holiday/strike confounding.",
         )
-        st.caption("Zero upload needed — great for instant live testing (~10–15s).")
+        st.caption("Simulated test data (zero download needed — ~10–15s).")
 
     st.divider()
     st.header("2. External Context & Brief")
@@ -225,14 +250,16 @@ if run_clicked:
         n_orders=n_synth_orders,
         skip_api=skip_api,
         llm_provider=llm_provider,
+        auto_download_url=auto_dl_url,
     )
 
 # Clean Option 2 landing view when no outputs have been computed yet
 if not FINDINGS_PATH.exists():
     st.info(
-        "### Ready to Analyze — Load Your Dataset in the Sidebar\n"
-        "1. **Choose a dataset** in the left sidebar: upload the Kaggle Olist `archive.zip` (or 9 CSVs), "
-        "use preloaded CSVs in `data/raw/`, or pick the **Built-in Synthetic Olist (Demo)**.\n"
+        "### Ready to Analyze — 1-Click Real Olist or Custom Upload\n"
+        "1. Keep **Preloaded Real Olist (95,824 orders)** selected in the left sidebar (auto-downloads the 9 real "
+        "Kaggle CSVs on first click), **or** switch to upload your own `archive.zip` / 9 CSVs, **or** try the "
+        "**Built-in Synthetic Olist (Demo)**.\n"
         "2. Click **▶ Run Full Analysis (M1 → M6)** to build the DuckDB warehouse and run all 6 modules live.\n"
         "3. Explore interactive charts, the Track 4 DAG, live ROI sliders, and the grounded executive brief."
     )

@@ -18,16 +18,21 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import re
+import tempfile
 import zipfile
 from pathlib import Path
 from typing import Dict, Iterable, List, Tuple
 
 import duckdb
+import requests
 
 from data.fetch_external import fetch_all_external
 from data.generate_sample import generate_synthetic_olist
 from src.common.config import (
     DEFAULT_DB_PATH,
+    DEFAULT_OLIST_DATA_URL,
     DETAILS_DIR,
     EXTERNAL_DATA_DIR,
     OLIST_REQUIRED_FILES,
@@ -61,6 +66,99 @@ def has_real_olist_csvs(raw_dir: Path = RAW_DATA_DIR) -> bool:
     """Return True if all 9 canonical Kaggle Olist CSV files are present in `raw_dir`."""
     _, missing = inspect_olist_dir(raw_dir)
     return len(missing) == 0
+
+
+def normalize_download_url(url: str) -> str:
+    """Convert standard Google Drive share links into direct download URLs; pass other URLs through."""
+    cleaned = url.strip()
+    m = re.search(r"drive\.google\.com/file/d/([A-Za-z0-9_-]+)", cleaned)
+    if m:
+        return f"https://drive.usercontent.google.com/download?id={m.group(1)}&export=download&confirm=t"
+    m2 = re.search(r"drive\.google\.com/open\?id=([A-Za-z0-9_-]+)", cleaned)
+    if m2:
+        return f"https://drive.usercontent.google.com/download?id={m2.group(1)}&export=download&confirm=t"
+    return cleaned
+
+
+def extract_olist_zip_path(zip_path: Path, target_dir: Path) -> Dict[str, object]:
+    """Stream-extract only the 9 canonical Olist CSVs from a ZIP on disk (ZipSlip-safe, low RAM)."""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    saved: List[str] = []
+    ignored: List[str] = []
+    if not zipfile.is_zipfile(zip_path):
+        raise RuntimeError(
+            "Downloaded file is not a valid ZIP archive. If using Google Drive, ensure the file is "
+            "shared publicly as 'Anyone with the link (Viewer)'."
+        )
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for member in zf.infolist():
+            if member.is_dir():
+                continue
+            member_base = Path(member.filename).name
+            if member_base in REQUIRED_FILE_SET:
+                dest = (target_dir / member_base).resolve()
+                if dest.parent != target_dir.resolve():
+                    continue
+                with zf.open(member, "r") as src, open(dest, "wb") as dst:
+                    while True:
+                        chunk = src.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        dst.write(chunk)
+                if member_base not in saved:
+                    saved.append(member_base)
+            elif not member.filename.startswith("__MACOSX"):
+                ignored.append(member_base)
+    present, missing = inspect_olist_dir(target_dir)
+    return {
+        "saved": sorted(saved),
+        "ignored": sorted(set(ignored)),
+        "present": present,
+        "missing": missing,
+        "is_complete": len(missing) == 0,
+    }
+
+
+def download_olist_zip_from_url(
+    url: str | None = None,
+    target_dir: Path = RAW_DATA_DIR,
+    timeout: int = 120,
+) -> Dict[str, object]:
+    """Stream-download the preloaded Kaggle Olist ZIP from a public URL and extract into `target_dir`."""
+    raw_url = (url or os.getenv("OLIST_DATA_URL") or DEFAULT_OLIST_DATA_URL).strip()
+    dl_url = normalize_download_url(raw_url)
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix="olist_dl_", suffix=".zip", dir=str(target_dir.parent))
+    os.close(tmp_fd)
+    tmp_path = Path(tmp_name)
+    try:
+        try:
+            with requests.get(dl_url, stream=True, timeout=timeout, allow_redirects=True) as resp:
+                resp.raise_for_status()
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                if "text/html" in ctype:
+                    raise RuntimeError(
+                        "The dataset URL returned an HTML webpage instead of a ZIP file. "
+                        "Check that the release/file is publicly accessible (Viewer)."
+                    )
+                with open(tmp_path, "wb") as dst:
+                    for chunk in resp.iter_content(chunk_size=1024 * 1024):
+                        if chunk:
+                            dst.write(chunk)
+        except requests.RequestException as exc:
+            raise RuntimeError(f"Could not download preloaded Olist ZIP from {dl_url}: {exc}") from exc
+
+        report = extract_olist_zip_path(tmp_path, target_dir)
+        if not report["is_complete"]:
+            raise RuntimeError(
+                f"Downloaded ZIP was missing {len(report['missing'])} required Olist CSV(s): "
+                f"{', '.join(report['missing'])}"
+            )
+        return report
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink()
 
 
 def extract_uploaded_olist_files(

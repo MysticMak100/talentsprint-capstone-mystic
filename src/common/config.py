@@ -20,6 +20,13 @@ BRIEF_PATH = OUTPUTS_DIR / "executive_brief.md"
 GROUND_TRUTH_PATH = SYNTHETIC_DATA_DIR / "synthetic_ground_truth.json"
 DAG_IMAGE_PATH = ROOT_DIR / "docs" / "assets" / "causal_dag_track4.png"
 
+# Read-only preloaded Kaggle Olist ZIP asset (not committed to Git; CC BY-NC-SA 4.0, Olist 2018)
+# Override via `OLIST_DATA_URL` env var or Streamlit/HF Secrets if hosting your own mirror.
+DEFAULT_OLIST_DATA_URL = (
+    "https://github.com/MysticMak100/talentsprint-capstone-mystic/releases/download/"
+    "data-v1/olist_brazilian_ecommerce.zip"
+)
+
 # Canonical 9 Olist Kaggle filenames (drop real Kaggle CSVs into data/raw/)
 OLIST_REQUIRED_FILES = [
     "olist_orders_dataset.csv",

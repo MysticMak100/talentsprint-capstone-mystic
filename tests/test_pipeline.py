@@ -106,6 +106,53 @@ def test_upload_extractor_handles_zip_and_blocks_zipslip(tmp_path: Path) -> None
     assert len(present) == 9 and missing == []
 
 
+def test_normalize_download_url_supports_github_and_gdrive() -> None:
+    from data.ingest import normalize_download_url
+
+    gh = "https://github.com/org/repo/releases/download/v1/olist.zip"
+    assert normalize_download_url(gh) == gh
+    gd = "https://drive.google.com/file/d/AbC_123-xyz/view?usp=sharing"
+    assert "drive.usercontent.google.com/download?id=AbC_123-xyz" in normalize_download_url(gd)
+
+
+def test_download_olist_zip_streams_and_rejects_html(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import requests
+    from data.ingest import download_olist_zip_from_url
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for fname in OLIST_REQUIRED_FILES:
+            zf.writestr(fname, "a\n1\n")
+    zip_bytes = buf.getvalue()
+
+    class _FakeResp:
+        def __init__(self, data: bytes, ctype: str) -> None:
+            self._data = data
+            self.headers = {"Content-Type": ctype}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def raise_for_status(self) -> None:
+            pass
+
+        def iter_content(self, chunk_size: int = 1024):
+            for i in range(0, len(self._data), chunk_size):
+                yield self._data[i : i + chunk_size]
+
+    monkeypatch.setattr(requests, "get", lambda *a, **kw: _FakeResp(zip_bytes, "application/zip"))
+    target = tmp_path / "raw_ok"
+    rep = download_olist_zip_from_url("https://example.com/olist.zip", target_dir=target)
+    assert rep["is_complete"] is True and len(rep["present"]) == 9
+
+    monkeypatch.setattr(requests, "get", lambda *a, **kw: _FakeResp(b"<html>login</html>", "text/html"))
+    with pytest.raises(RuntimeError, match="HTML webpage"):
+        download_olist_zip_from_url("https://example.com/olist.zip", target_dir=tmp_path / "raw_bad")
+
+
 def test_m1_kitagawa_identity_exact_and_ops_diagnostics() -> None:
     d = json.loads((DETAILS_DIR / "m1_details.json").read_text(encoding="utf-8"))
     win = d["comparison_windows"]
